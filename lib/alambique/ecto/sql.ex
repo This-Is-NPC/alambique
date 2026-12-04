@@ -343,8 +343,14 @@ if Code.ensure_loaded?(Ecto) do
       compile_param(idx, params, ctx, hint)
     end
 
-    defp compile_expr(%Tagged{value: inner, type: type}, params, ctx, _hint) do
-      compile_expr(inner, params, ctx, type)
+    defp compile_expr(%Tagged{value: inner, type: type}, params, ctx, hint) do
+      resolved = resolve_param_type(type, ctx.schema, hint)
+      compile_expr(inner, params, ctx, resolved)
+    end
+
+    defp compile_expr({:type, [], [inner, type]}, params, ctx, hint) do
+      resolved = resolve_param_type(type, ctx.schema, hint)
+      compile_expr(inner, params, ctx, resolved)
     end
 
     defp compile_expr({op, [], [lhs, rhs]}, params, ctx, _hint)
@@ -446,6 +452,15 @@ if Code.ensure_loaded?(Ecto) do
       end
     end
 
+    defp compile_in(lhs, %Tagged{value: values, type: param_type}, params, ctx)
+         when is_list(values) do
+      lhs_hint = expr_field_type(lhs, ctx)
+
+      with {:ok, lhs_sql, lhs_params} <- compile_expr(lhs, params, ctx, nil) do
+        compile_in_values(lhs_sql, lhs_params, values, param_type, lhs_hint, ctx.schema)
+      end
+    end
+
     defp compile_in(_lhs, [], _params, _ctx), do: {:ok, "0 = 1", []}
 
     defp compile_in(lhs, list, params, ctx) when is_list(list) do
@@ -464,7 +479,7 @@ if Code.ensure_loaded?(Ecto) do
 
     defp compile_in_values(lhs_sql, lhs_params, values, param_type, hint, schema)
          when is_list(values) do
-      elem_type = resolve_param_type(param_type, schema, hint)
+      elem_type = resolve_in_elem_type(param_type, schema, hint)
 
       with {:ok, dumped} <- dump_list(values, elem_type, []) do
         placeholders = Enum.map_join(dumped, ", ", fn _ -> "?" end)
@@ -497,7 +512,8 @@ if Code.ensure_loaded?(Ecto) do
 
     defp fetch_param(params, idx) do
       case Enum.fetch(params, idx) do
-        {:ok, entry} -> {:ok, entry}
+        {:ok, {_value, _param_type} = entry} -> {:ok, entry}
+        {:ok, other} -> {:error, {:invalid_param, idx, other}}
         :error -> {:error, {:missing_param, idx}}
       end
     end
@@ -538,6 +554,15 @@ if Code.ensure_loaded?(Ecto) do
       end
     end
 
+    defp resolve_in_elem_type({:array, inner}, schema, hint),
+      do: resolve_param_type(inner, schema, hint)
+
+    defp resolve_in_elem_type({:in, inner}, schema, hint),
+      do: resolve_param_type(inner, schema, hint)
+
+    defp resolve_in_elem_type(type, schema, hint),
+      do: resolve_param_type(type, schema, hint)
+
     defp resolve_param_type({0, field}, schema, _hint) when is_atom(field),
       do: field_type(schema, field)
 
@@ -560,7 +585,12 @@ if Code.ensure_loaded?(Ecto) do
          do: field_type(schema, field)
 
     defp select_type({:count, [], _args}, _params, _ctx), do: :integer
-    defp select_type(%Tagged{type: type}, _params, _ctx), do: type
+
+    defp select_type(%Tagged{type: type}, _params, %{schema: schema}),
+      do: resolve_param_type(type, schema, :any)
+
+    defp select_type({:type, [], [_inner, type]}, _params, %{schema: schema}),
+      do: resolve_param_type(type, schema, :any)
 
     defp select_type({:^, [], [idx]}, params, %{schema: schema}) when is_integer(idx) do
       case Enum.fetch(params, idx) do
