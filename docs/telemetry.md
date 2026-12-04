@@ -67,7 +67,7 @@ instance name, `location` the id of the location and `class` the state.
 
 | Event | Measurements | Metadata |
 | --- | --- | --- |
-| `[:alambique, :store, :breaker, :open]` | `cooldown_ms` (the configured cool-down; the wait is up to 20 % longer) | `instance`, `location`, `class`, `reason` (`:failures`: `breaker: [failures:]` failures in a row; `:probe_failed`: the probe after a cool-down failed) |
+| `[:alambique, :store, :breaker, :open]` | `cooldown_ms` (the configured cool-down; the wait is up to 20 % longer) | `instance`, `location`, `class`, `reason` (`:failures`: `breaker: [failures:]` failures in a row; `:probe_failed`: the probe after a cool-down failed), `first_failure` (bounded `%{reason, class, operation}` of the failure that started the streak), `opened_by` (bounded `%{reason, class, operation}` of the failure that opened or reopened the breaker) |
 | `[:alambique, :store, :breaker, :close]` | none | `instance`, `location`, `class` |
 | `[:alambique, :store, :too_large]` | `size` (bytes the object has, or declared), `max` (its cap, `read_limits:`) | `key`: an object over its cap was refused before it was held; not a store failure, not counted by the breaker |
 | `[:alambique, :store, :failure]` | none | `instance`, `location`, `class`, `operation` (`:put`, `:get`, `:head`, `:get_range`, `:list`, `:delete`; `nil` for a killed request that was in none), `reason` (below), `counted` (`true` if it counted toward `breaker: [failures:]`), `kind` and `detail` (the crash, below; `nil` when the failure is not a crash) |
@@ -80,20 +80,21 @@ is one of a closed set:
 | --- | --- | --- |
 | `{:http, status}` | The store answered with a 5xx. | `true` |
 | `:timeout_recv` | The request left and no answer came before `receive_timeout` or before the request was killed at `op_timeout_ms`. A store that does not report how far a request got is taken to be in this case. | `true` |
-| `:timeout_connect` | A connection was taken from the pool but the store did not accept it in time. | `true` |
+| `:timeout_connect` | Opening a connection to the store (`[:finch, :connect, :start]`) timed out before the store accepted it. | `true` |
 | `:transport` | Any other transport error: connection refused, reset, closed, or a crash of the HTTP client of `Store.S3` (`{:request_crashed, ...}`) after the request was sent. | `true` |
-| `:crashed` | The store module raised, threw or exited (`{:store_crashed, ...}`), other than the wait for a pool connection. | `true` |
-| `:local` | The request never left: it waited for a connection of the pool (`finch: [pool_timeout:]`, `pool_size:`) and gave up, or its process was killed at its deadline before it sent anything, or the store module crashed on that wait. This is the node's overload, not the store's. | `false` |
+| `:crashed` | The store module raised, threw or exited (`{:store_crashed, ...}`), other than a local pool wait or pool supervisor failure. | `true` |
+| `:local` | The request failed locally: it waited for a connection of the pool (`finch: [pool_timeout:]`, `pool_size:`) or pool startup (`:pool_not_available`, `Req.FinchSupervisor`) and gave up, failed or was killed before starting connect/send (`:queued`, `:checked_out`), or was killed at its deadline after the store had already delivered a non-5xx response (`:received`). This is the node's overload, not the store's. | `false` |
 
 `kind` and `detail` are set for a `:crashed` failure, for the `:transport` of
 a crashed client, and for a `:local` one that was a crash. `kind` is `:error`,
-`:throw` or `:exit`. `detail` is `:pool_checkout_timeout` or
-`:pool_checkout_noproc` when the crash was the wait for a pool connection (the
-exit of `NimblePool.checkout!/4`, or the error Finch raises for it), and
-otherwise a string: `inspect/2` of the exception or reason, cut to at most
-`breaker: [detail_limit:]` characters (default 200). Crashes are also logged as
-warnings, at most one line every `breaker: [log_interval_ms:]` (default
-10 000) for each store.
+`:throw` or `:exit`. `detail` is a short atom (`:pool_checkout_timeout`,
+`:pool_checkout_noproc`, `:pool_checkout_closed`, `:pool_not_available`,
+`:pool_supervisor_timeout`, `:pool_supervisor_noproc`,
+`:pool_supervisor_closed`) when the crash was a local pool wait, pool
+unavailability or pool supervisor exit, and otherwise a string: `inspect/2` of
+the exception or reason, cut to at most `breaker: [detail_limit:]` characters
+(default 200). Crashes are also logged as warnings, at most one line every
+`breaker: [log_interval_ms:]` (default 10 000) for each store.
 
 A request that fails with `:local` neither counts nor resets the run of
 failures. An answer of a working store (`:not_found`, `:precondition_failed`,
@@ -101,7 +102,11 @@ a 4xx) is not a failure and emits nothing.
 
 `Alambique.breaker_status/1` gives the current state of each breaker without
 waiting for an event: for each location the default state, and under `feed` the
-state of the feed objects.
+state of the feed objects. When a failure streak is active, `first_failure`
+holds the bounded `%{reason, class, operation}` (`class` is `:http`,
+`:timeout`, `:transport` or `:crash`) that started it; while open or half-open,
+`opened_by` holds the failure that opened or reopened the breaker. Both keys
+are omitted once a success resets the streak or closes the breaker.
 
 While the breaker is open a store request answers `{:error, :store_unavailable}`
 without reaching the store, and emits nothing. A failed request that reached

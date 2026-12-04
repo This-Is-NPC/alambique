@@ -13,9 +13,13 @@ defmodule Alambique.Store.Breaker do
   #   3. `probe_until`: when the probe in flight is given up; 0 is none.
   #   4. wall-clock ms of the last change between closed and open, for `status/1`.
   #   5. monotonic ms of the last crash written to the log; 0 is none.
+  #   6. packed `{reason, operation}` of the first counted failure in the
+  #      current streak; 0 is none.
+  #   7. packed `{reason, operation}` of the counted failure that opened (or
+  #      reopened) the breaker; 0 is none.
   #
-  # The failures stay counted while it is open, until it closes, so `status/1`
-  # shows what opened it.
+  # The failures and diagnostic slots stay populated while it is open, until it
+  # closes, so `status/1` shows what started the streak and what opened it.
   #
   # Closed, `failures` failures in a row open it. Open, a request answers
   # `{:error, :store_unavailable}` without touching the store. When `open_until`
@@ -30,12 +34,13 @@ defmodule Alambique.Store.Breaker do
   # `:precondition_failed` (normal for leases and fences), `:too_large` (an
   # object over its cap) and HTTP 4xx are
   # answers of a store that works. A request that never left, because it waited
-  # for a connection of the pool when it gave up, or because its process was
-  # killed before it sent anything (`:local`, `Store.Phase`), is the node's
-  # overload and not a failure of the store: it neither counts nor resets the
-  # run, and a probe that ends so lets the next request be the probe. A crash of
-  # the store module that is the node's own wait for a pool connection is local
-  # too (`Store.Crash`). Every failure, counted or not, is reported in
+  # for a connection of the pool when it gave up, was killed before connecting
+  # or sending, or was killed after the store already delivered a non-5xx
+  # response (`:local`, `Store.Phase`), is the node's overload and not a failure
+  # of the store: it neither counts nor resets the run, and a probe that ends so
+  # lets the next request be the probe. A crash of the store module or HTTP
+  # client that is the node's own pool wait or pool unavailability is local too
+  # (`Store.Crash`). Every failure, counted or not, is reported in
   # `[:store, :failure]`, a crash with its `kind` and a bounded `detail`, and
   # written to the log at most once every `log_interval_ms`.
 
@@ -47,6 +52,31 @@ defmodule Alambique.Store.Breaker do
   require Logger
 
   @jitter 0.2
+
+  @type failure_reason ::
+          {:http, non_neg_integer}
+          | :timeout_recv
+          | :timeout_connect
+          | :transport
+          | :crashed
+
+  @type failure_class :: :http | :timeout | :transport | :crash
+
+  @type operation :: :put | :get | :head | :get_range | :list | :delete | nil
+
+  @type failure_info :: %{
+          reason: failure_reason,
+          class: failure_class,
+          operation: operation
+        }
+
+  @type status :: %{
+          required(:state) => :closed | :open | :half_open,
+          required(:since_ms) => integer,
+          required(:failures) => non_neg_integer,
+          optional(:first_failure) => failure_info,
+          optional(:opened_by) => failure_info
+        }
 
   @type t :: %{
           ref: :atomics.atomics_ref(),
@@ -81,7 +111,7 @@ defmodule Alambique.Store.Breaker do
 
   defp new_ref do
     Phase.attach()
-    ref = :atomics.new(5, signed: true)
+    ref = :atomics.new(7, signed: true)
     :atomics.put(ref, 4, wall_ms())
     ref
   end
@@ -156,23 +186,40 @@ defmodule Alambique.Store.Breaker do
   has passed and the next request is the probe, or it is in flight). `since_ms`
   is wall-clock Unix ms; a half-open breaker has been so since its cool-down
   ended. `failures` is the run that opened it, or the run so far while closed.
+  When failures are recorded, `first_failure` names the bounded failure that
+  started the current streak; while open or half-open, `opened_by` names the
+  failure that opened (or reopened) it. Both are omitted when cleared.
   """
-  @spec status(t) :: %{
-          state: :closed | :open | :half_open,
-          since_ms: integer,
-          failures: non_neg_integer
-        }
+  @spec status(t) :: status
   def status(%{ref: ref} = breaker) do
     open_until = :atomics.get(ref, 1)
     failures = :atomics.get(ref, 2)
     since = :atomics.get(ref, 4)
     elapsed = breaker.now.() - open_until
 
-    cond do
-      open_until == 0 -> %{state: :closed, since_ms: since, failures: failures}
-      elapsed < 0 -> %{state: :open, since_ms: since, failures: failures}
-      true -> %{state: :half_open, since_ms: wall_ms() - elapsed, failures: failures}
-    end
+    open_until
+    |> base_status(failures, since, elapsed)
+    |> attach_failures(ref, open_until, failures)
+  end
+
+  defp base_status(0, failures, since, _elapsed),
+    do: %{state: :closed, since_ms: since, failures: failures}
+
+  defp base_status(_open_until, failures, since, elapsed) when elapsed < 0,
+    do: %{state: :open, since_ms: since, failures: failures}
+
+  defp base_status(_open_until, failures, _since, elapsed),
+    do: %{state: :half_open, since_ms: wall_ms() - elapsed, failures: failures}
+
+  defp attach_failures(base, _ref, 0, 0), do: base
+
+  defp attach_failures(base, ref, 0, _failures),
+    do: maybe_put(base, :first_failure, decode_failure(:atomics.get(ref, 6)))
+
+  defp attach_failures(base, ref, _open_until, _failures) do
+    base
+    |> maybe_put(:first_failure, decode_failure(:atomics.get(ref, 6)))
+    |> maybe_put(:opened_by, decode_failure(:atomics.get(ref, 7)))
   end
 
   @doc """
@@ -211,18 +258,20 @@ defmodule Alambique.Store.Breaker do
   @doc """
   Records a request killed at its deadline, which never reported; `where` is
   the `{operation, phase}` its process was in (`Store.Phase.of/1`). It counts
-  unless the request had not left. Only a closed breaker counts it: a probe
-  that hangs is given up by its own timeout.
+  unless the request had not started network I/O (`:queued`, `:checked_out`) or
+  had already received a non-5xx answer (`:received`). Only a closed breaker
+  counts it: a probe that hangs is given up by its own timeout.
   """
   @spec timed_out(term, {atom, Phase.phase()} | nil) :: :ok
   def timed_out({__MODULE__, %{breaker: breaker}}, where) do
     {operation, phase} = where || {nil, :queued}
 
-    if phase == :queued do
+    if local_deadline_phase?(phase) do
       report(breaker, operation, :local, false, nil)
     else
-      report(breaker, operation, timeout_reason(phase), true, nil)
-      failed(breaker, :closed)
+      reason = timeout_reason(phase)
+      report(breaker, operation, reason, true, nil)
+      failed(breaker, :closed, encode_failure(reason, operation))
     end
 
     :ok
@@ -333,7 +382,7 @@ defmodule Alambique.Store.Breaker do
 
       {:failure, reason} ->
         report(breaker, operation, reason, true, crash(result))
-        failed(breaker, ticket)
+        failed(breaker, ticket, encode_failure(reason, operation))
 
       :local ->
         report(breaker, operation, :local, false, crash(result))
@@ -342,17 +391,24 @@ defmodule Alambique.Store.Breaker do
   end
 
   # What a result says about the store, given how far the request got.
-  defp outcome({:error, :not_found}, _phase), do: :ok
-  defp outcome({:error, :precondition_failed}, _phase), do: :ok
-  defp outcome({:error, {:too_large, _size, _max}}, _phase), do: :ok
+  defp outcome({:error, reason}, phase), do: error_outcome(reason, phase)
+  defp outcome(_ok, _phase), do: :ok
 
-  defp outcome({:error, {:http, status, _}}, _phase) when is_integer(status),
+  defp error_outcome(reason, _phase) when reason in [:not_found, :precondition_failed], do: :ok
+  defp error_outcome({:too_large, _size, _max}, _phase), do: :ok
+
+  defp error_outcome({:http, status, _}, _phase) when is_integer(status),
     do: if(status >= 500, do: {:failure, {:http, status}}, else: :ok)
 
-  defp outcome({:error, _}, :queued), do: :local
+  defp error_outcome(_reason, phase) when phase in [:queued, :checked_out], do: :local
 
-  defp outcome({:error, {tag, kind, reason}}, _phase)
-       when tag in [:store_crashed, :request_crashed] do
+  defp error_outcome({tag, kind, reason}, _phase)
+       when tag in [:store_crashed, :request_crashed],
+       do: crash_outcome(tag, kind, reason)
+
+  defp error_outcome(reason, phase), do: transport_outcome(unwrap_reason(reason), phase)
+
+  defp crash_outcome(tag, kind, reason) do
     cond do
       Crash.local?(kind, reason) -> :local
       tag == :store_crashed -> {:failure, :crashed}
@@ -360,13 +416,20 @@ defmodule Alambique.Store.Breaker do
     end
   end
 
-  defp outcome({:error, :timeout}, phase), do: {:failure, timeout_reason(phase)}
-  defp outcome({:error, _}, _phase), do: {:failure, :transport}
-  defp outcome(_ok, _phase), do: :ok
+  defp unwrap_reason(%{__struct__: _, reason: reason}), do: reason
+  defp unwrap_reason(reason), do: reason
 
-  # A timeout with a connection still to open is the store not accepting it; a
-  # store that does not say how far it got is taken to have been sent the request.
-  defp timeout_reason(:checked_out), do: :timeout_connect
+  defp transport_outcome(reason, _phase) when reason in [:pool_timeout, :pool_not_available],
+    do: :local
+
+  defp transport_outcome(:timeout, phase), do: {:failure, timeout_reason(phase)}
+  defp transport_outcome(_reason, _phase), do: {:failure, :transport}
+
+  defp local_deadline_phase?(phase), do: phase in [:queued, :checked_out, :received]
+
+  # A timeout while opening a connection is the store not accepting it; a store
+  # that does not say how far it got is taken to have been sent the request.
+  defp timeout_reason(:connecting), do: :timeout_connect
   defp timeout_reason(_phase), do: :timeout_recv
 
   # The crash of the store call, if the result is one.
@@ -422,7 +485,12 @@ defmodule Alambique.Store.Breaker do
   # Anything but a closed breaker ignores the requests that started before it
   # opened.
   defp succeeded(%{ref: ref}, :closed) do
-    if :atomics.get(ref, 2) != 0 and :atomics.get(ref, 1) == 0, do: :atomics.put(ref, 2, 0)
+    if :atomics.get(ref, 2) != 0 and :atomics.get(ref, 1) == 0 do
+      :atomics.put(ref, 6, 0)
+      :atomics.put(ref, 7, 0)
+      :atomics.put(ref, 2, 0)
+    end
+
     :ok
   end
 
@@ -431,35 +499,110 @@ defmodule Alambique.Store.Breaker do
       :atomics.put(ref, 2, 0)
       :atomics.put(ref, 3, 0)
       :atomics.put(ref, 4, wall_ms())
+      :atomics.put(ref, 6, 0)
+      :atomics.put(ref, 7, 0)
       Telemetry.emit([:store, :breaker, :close], breaker.meta)
     end
 
     :ok
   end
 
-  defp failed(%{ref: ref} = breaker, :closed) do
-    if :atomics.get(ref, 1) == 0 and :atomics.add_get(ref, 2, 1) >= breaker.failures,
-      do: open(breaker, 0, :failures)
-
-    :ok
-  end
-
-  defp failed(breaker, {:probe, open_until}), do: open(breaker, open_until, :probe_failed)
-
-  defp open(%{ref: ref} = breaker, from, reason) do
-    if :atomics.compare_exchange(ref, 1, from, nonzero(breaker.now.() + cooldown(breaker))) == :ok do
-      :atomics.put(ref, 3, 0)
-      :atomics.put(ref, 4, wall_ms())
-
-      Telemetry.emit(
-        [:store, :breaker, :open],
-        %{cooldown_ms: breaker.cooldown_ms},
-        Map.put(breaker.meta, :reason, reason)
-      )
+  defp failed(%{ref: ref} = breaker, :closed, failure) do
+    if :atomics.get(ref, 1) == 0 do
+      count = :atomics.add_get(ref, 2, 1)
+      record_streak_start(ref, count, failure)
+      if count >= breaker.failures, do: open(breaker, 0, :failures, failure)
     end
 
     :ok
   end
+
+  defp failed(breaker, {:probe, open_until}, failure),
+    do: open(breaker, open_until, :probe_failed, failure)
+
+  defp open(%{ref: ref} = breaker, from, reason, failure) do
+    if :atomics.compare_exchange(ref, 1, from, nonzero(breaker.now.() + cooldown(breaker))) == :ok do
+      :atomics.put(ref, 3, 0)
+      :atomics.put(ref, 4, wall_ms())
+      record_first_failure(ref, failure)
+      :atomics.put(ref, 7, failure)
+
+      first = decode_failure(:atomics.get(ref, 6)) || decode_failure(failure)
+
+      meta =
+        breaker.meta
+        |> Map.put(:reason, reason)
+        |> Map.put(:first_failure, first)
+        |> Map.put(:opened_by, decode_failure(failure))
+
+      Telemetry.emit([:store, :breaker, :open], %{cooldown_ms: breaker.cooldown_ms}, meta)
+    end
+
+    :ok
+  end
+
+  defp record_streak_start(ref, 1, failure) do
+    if :atomics.get(ref, 1) == 0,
+      do: :atomics.put(ref, 6, failure),
+      else: record_first_failure(ref, failure)
+  end
+
+  defp record_streak_start(ref, _count, failure), do: record_first_failure(ref, failure)
+
+  defp record_first_failure(ref, failure) do
+    _ = :atomics.compare_exchange(ref, 6, 0, failure)
+    :ok
+  end
+
+  # Packs a counted failure into one 64-bit atomic slot (LSB -> MSB):
+  # bits 0..2 reason tag (1..5; 0 = none), bits 3..6 operation (0..6),
+  # bits 7..22 HTTP status (0 for non-HTTP).
+  defp encode_failure(reason, operation) do
+    {tag, status} = encode_reason(reason)
+    op = encode_operation(operation)
+    Bitwise.bor(tag, Bitwise.bor(Bitwise.bsl(op, 3), Bitwise.bsl(status, 7)))
+  end
+
+  defp encode_reason(:timeout_recv), do: {1, 0}
+  defp encode_reason(:timeout_connect), do: {2, 0}
+  defp encode_reason(:transport), do: {3, 0}
+  defp encode_reason(:crashed), do: {4, 0}
+  defp encode_reason({:http, status}), do: {5, min(max(status, 0), 0xFFFF)}
+
+  defp encode_operation(:put), do: 1
+  defp encode_operation(:get), do: 2
+  defp encode_operation(:head), do: 3
+  defp encode_operation(:get_range), do: 4
+  defp encode_operation(:list), do: 5
+  defp encode_operation(:delete), do: 6
+  defp encode_operation(_), do: 0
+
+  defp decode_failure(0), do: nil
+
+  defp decode_failure(code) do
+    tag = Bitwise.band(code, 0x7)
+    op = decode_operation(Bitwise.band(Bitwise.bsr(code, 3), 0xF))
+    status = Bitwise.band(Bitwise.bsr(code, 7), 0xFFFF)
+    {reason, class} = decode_reason(tag, status)
+    %{reason: reason, class: class, operation: op}
+  end
+
+  defp decode_reason(1, _status), do: {:timeout_recv, :timeout}
+  defp decode_reason(2, _status), do: {:timeout_connect, :timeout}
+  defp decode_reason(3, _status), do: {:transport, :transport}
+  defp decode_reason(4, _status), do: {:crashed, :crash}
+  defp decode_reason(5, status), do: {{:http, status}, :http}
+
+  defp decode_operation(1), do: :put
+  defp decode_operation(2), do: :get
+  defp decode_operation(3), do: :head
+  defp decode_operation(4), do: :get_range
+  defp decode_operation(5), do: :list
+  defp decode_operation(6), do: :delete
+  defp decode_operation(_), do: nil
+
+  defp maybe_put(map, _key, nil), do: map
+  defp maybe_put(map, key, value), do: Map.put(map, key, value)
 
   # Jitter keeps the nodes of a cluster from probing the store together.
   defp cooldown(%{cooldown_ms: ms, jitter: jitter}), do: ms + round(ms * jitter * :rand.uniform())

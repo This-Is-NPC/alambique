@@ -84,7 +84,22 @@ defmodule Alambique.StoreBreakerPropertiesTest do
 
   # The model: `state` is `:closed` or `{:open, until}`; once `now` passes
   # `until` the breaker is half-open and `probe` is the request that tests it.
-  defp model, do: %{state: :closed, fails: 0, probe: nil, now: 0, pending: [], next: 0}
+  defp model do
+    %{
+      state: :closed,
+      fails: 0,
+      first_failure: nil,
+      opened_by: nil,
+      probe: nil,
+      now: 0,
+      pending: [],
+      next: 0
+    }
+  end
+
+  defp failure_info(:fail), do: %{reason: {:http, 500}, class: :http, operation: :get}
+  defp failure_info(:timeout), do: %{reason: :timeout_recv, class: :timeout, operation: :get}
+  defp failure_info(:crash), do: %{reason: :crashed, class: :crash, operation: :get}
 
   defp admit(%{state: :closed}), do: :closed
 
@@ -146,11 +161,20 @@ defmodule Alambique.StoreBreakerPropertiesTest do
 
   defp finish(%{state: :closed} = m, :closed, outcome) do
     if outcome in @failing do
+      info = failure_info(outcome)
+      first = m.first_failure || info
+
       if m.fails + 1 >= @failures,
-        do: %{m | state: {:open, m.now + @cooldown}, fails: m.fails + 1},
-        else: %{m | fails: m.fails + 1}
+        do: %{
+          m
+          | state: {:open, m.now + @cooldown},
+            fails: m.fails + 1,
+            first_failure: first,
+            opened_by: info
+        },
+        else: %{m | fails: m.fails + 1, first_failure: first}
     else
-      %{m | fails: 0}
+      %{m | fails: 0, first_failure: nil, opened_by: nil}
     end
   end
 
@@ -158,8 +182,8 @@ defmodule Alambique.StoreBreakerPropertiesTest do
 
   defp finish(m, :probe, outcome) do
     if outcome in @failing,
-      do: %{m | state: {:open, m.now + @cooldown}, probe: nil},
-      else: %{m | state: :closed, fails: 0, probe: nil}
+      do: %{m | state: {:open, m.now + @cooldown}, probe: nil, opened_by: failure_info(outcome)},
+      else: %{m | state: :closed, fails: 0, probe: nil, first_failure: nil, opened_by: nil}
   end
 
   defp expected_state(%{state: :closed}), do: :closed
@@ -190,6 +214,12 @@ defmodule Alambique.StoreBreakerPropertiesTest do
           status = Breaker.status(breaker)
           assert status.state == expected_state(m), "status after #{inspect(step)}: #{inspect(m)}"
           assert status.failures == m.fails, "failures after #{inspect(step)}: #{inspect(m)}"
+
+          assert status[:first_failure] == m.first_failure,
+                 "first_failure after #{inspect(step)}: #{inspect(m)}"
+
+          assert status[:opened_by] == m.opened_by,
+                 "opened_by after #{inspect(step)}: #{inspect(m)}"
 
           m
         end)
