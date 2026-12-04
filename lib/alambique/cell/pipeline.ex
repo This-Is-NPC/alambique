@@ -10,8 +10,8 @@ defmodule Alambique.Cell.Pipeline do
 
   alias Alambique.Cell.{Commit, Layout, Pipe, State}
   alias Alambique.Compaction.{Compactor, Hold}
-  alias Alambique.Feed.Publisher
   alias Alambique.{Fault, Lease, Sqlite, Telemetry}
+  alias Alambique.Feed.Publisher
   alias Alambique.Replication.{Replicator, Sidecar}
 
   @doc "Whether no commit is pending and no batch is in flight."
