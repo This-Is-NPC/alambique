@@ -3,7 +3,7 @@ defmodule Alambique.Replication.Restore do
   # Rebuilds a database file from snapshots and segments (design §6).
 
   alias Alambique.Fault
-  alias Alambique.Replication.{Budget, Chain, Format, Keys, Native, Objects, Retry}
+  alias Alambique.Replication.{Budget, Chain, Codec, Format, Keys, Native, Objects, Retry}
   alias Alambique.Telemetry
 
   @flag Bitwise.bsl(1, 63)
@@ -31,7 +31,7 @@ defmodule Alambique.Replication.Restore do
         }
 
   @spec run(
-          Alambique.Replication.ctx(),
+          Codec.ctx(),
           String.t(),
           Path.t(),
           Alambique.Replication.target(),
@@ -77,7 +77,10 @@ defmodule Alambique.Replication.Restore do
       budget: Budget.new(ctx.max_inflight_bytes),
       # Weight of the file the walk is working on, held until its next read.
       current: :atomics.new(1, []),
-      lazy: opts[:lazy],
+      # Encrypted envelopes authenticate the whole object via AEAD before
+      # serving any page to SQLite, so lazy ranged restores fall back to
+      # whole-object restores when encryption is enabled.
+      lazy: if(Codec.enabled?(ctx), do: nil, else: opts[:lazy]),
       prefetched: :ets.new(:restore_prefetched, [:set, :public]),
       heads: :ets.new(:restore_heads, [:set, :public]),
       # Page-hash sidecars read ahead (`start_sidecars/2`): by object key,
@@ -154,12 +157,28 @@ defmodule Alambique.Replication.Restore do
     _ = File.rm(env.tmp)
   end
 
-  # Never fall back to another chain around an epoch regression or an
-  # unsupported storage format version.
+  # Never fall back to another chain around an epoch regression, an unsupported
+  # storage format version, or an encryption/authentication failure.
   defp fatal_error?({:epoch_regression, _, _, _}), do: true
-  defp fatal_error?({_, _, {:unsupported_format, _}}), do: true
-  defp fatal_error?({_, _, {:invalid_format, _}}), do: true
+
+  defp fatal_error?({tag, _})
+       when tag in [:decryption_failed, :key_error, :unencrypted_object],
+       do: true
+
+  defp fatal_error?({_, _, reason}), do: fatal_inner?(reason)
   defp fatal_error?(_reason), do: false
+
+  defp fatal_inner?({tag, _})
+       when tag in [
+              :unsupported_format,
+              :invalid_format,
+              :decryption_failed,
+              :key_error,
+              :unencrypted_object
+            ],
+       do: true
+
+  defp fatal_inner?(_reason), do: false
 
   defp attempt(env, start) do
     _ = File.rm(env.tmp)
@@ -1130,10 +1149,18 @@ defmodule Alambique.Replication.Restore do
     end
   end
 
-  # A file the prefetch did not take. The first range says its size and is the
-  # whole file when it is small; otherwise the budget is made to fit the file
-  # before it is read.
+  # A file the prefetch did not take. Encrypted objects are always fetched and
+  # authenticated whole; plaintext objects probe the first range first so small
+  # files take one request and large ones size their budget before reading.
   defp fetch_bounded(env, key) do
+    if Codec.enabled?(env.ctx) do
+      Objects.fetch(env.ctx, key, env.deadline)
+    else
+      fetch_bounded_ranged(env, key)
+    end
+  end
+
+  defp fetch_bounded_ranged(env, key) do
     hold(env, env.window)
 
     case range(env, key, 0, env.window) do
