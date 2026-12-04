@@ -22,8 +22,9 @@ defmodule Alambique.Store.S3 do
       again when the expiry is less than `:credentials_refresh_margin_ms`
       away (default `300_000`), when it gave no expiry and
       `:credentials_ttl_ms` (default `300_000`) have passed, or when the store
-      answers `ExpiredToken` with status 400 or 403 (the request is then sent
-      once more with the new credentials). Concurrent requests may call it
+      answers `ExpiredToken` or `TokenRefreshRequired` with status 400 or 403
+      (the request is then sent once more with the new credentials). Concurrent
+      requests may call it
       more than once. The cache lives in `:persistent_term`, keyed by the
       function: pass a stable one such as `&MyMod.creds/0`, because a new
       closure per config leaves an extra entry.
@@ -73,8 +74,9 @@ defmodule Alambique.Store.S3 do
   raises or exits (`{:request_crashed, kind, reason}`), for example when its
   pool of connections is exhausted.
 
-  Returned etags have their quotes stripped. Metadata keys come back
-  lowercased, because HTTP header names are case-insensitive.
+  Returned etags have whitespace, any weak `W/` prefix, and quotes stripped.
+  Metadata keys come back lowercased, because HTTP header names are
+  case-insensitive.
   """
   @behaviour Alambique.Store
 
@@ -132,9 +134,26 @@ defmodule Alambique.Store.S3 do
 
     case request(config, :put, key, headers: headers, body: IO.iodata_to_binary(body)) do
       {:ok, %{status: status} = resp} when status in 200..299 -> {:ok, etag(resp)}
-      other -> error(other)
+      other -> put_error(condition, other)
     end
   end
+
+  # AWS S3 answers 409 ConditionalRequestConflict when concurrent conditional
+  # puts race on the same key, and 404 NoSuchKey when an If-Match put targets
+  # an object that does not exist.
+  defp put_error(condition, {:ok, %{status: 409, body: body}}) when condition != :none do
+    if String.starts_with?(body, "ConditionalRequestConflict"),
+      do: {:error, :precondition_failed},
+      else: {:error, {:http, 409, body}}
+  end
+
+  defp put_error({:if_match, _}, {:ok, %{status: 404, body: body}}) do
+    if String.starts_with?(body, "NoSuchKey"),
+      do: {:error, :precondition_failed},
+      else: {:error, :not_found}
+  end
+
+  defp put_error(_condition, other), do: error(other)
 
   @impl true
   def get(config, key) do
@@ -473,7 +492,9 @@ defmodule Alambique.Store.S3 do
   end
 
   defp expired_token?(body),
-    do: is_binary(body) and body =~ ~r{<Code>ExpiredToken(Exception)?</Code>}
+    do:
+      is_binary(body) and
+        body =~ ~r{<Code>(?:ExpiredToken(?:Exception)?|TokenRefreshRequired)</Code>}
 
   defp encode_path(key) do
     key
@@ -488,8 +509,17 @@ defmodule Alambique.Store.S3 do
   defp meta_headers(meta), do: for({k, v} <- meta, do: {"x-amz-meta-" <> k, v})
 
   defp etag(resp) do
-    resp |> Req.Response.get_header("etag") |> List.first("") |> String.trim("\"")
+    resp
+    |> Req.Response.get_header("etag")
+    |> List.first("")
+    |> String.trim()
+    |> strip_weak_etag()
+    |> String.trim("\"")
   end
+
+  defp strip_weak_etag("W/" <> rest), do: rest
+  defp strip_weak_etag("w/" <> rest), do: rest
+  defp strip_weak_etag(value), do: value
 
   # `Content-Range: bytes 0-99/12345` or, for an unsatisfiable range, `bytes */12345`.
   defp total_size(resp) do
