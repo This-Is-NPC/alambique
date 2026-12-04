@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.20.0](https://github.com/This-Is-NPC/alambique/compare/v0.19.0...v0.20.0) (2026-12-04)
+
+
+### Features
+
+* **clone:** add logical cell cloning API ([8b4a335](https://github.com/This-Is-NPC/alambique/commit/8b4a3351f29b298a08d204db3cb24a1d0bf2203f))
+* **config:** add presets and resource budgets ([55f97d6](https://github.com/This-Is-NPC/alambique/commit/55f97d680ac2ea1edd95e4a01de2dbddab4fa5ed))
+* **crypto:** add per-cell envelope encryption ([9404946](https://github.com/This-Is-NPC/alambique/commit/94049465ed41aca080d2171bdde564a4c92d1ac9))
+* **ecto:** add optional cell-scoped Ecto API ([9c05dc6](https://github.com/This-Is-NPC/alambique/commit/9c05dc689a1548a128c2ca38bd9309e771c99e51))
+* **move:** add two-phase pre-warm handoff ([d404d83](https://github.com/This-Is-NPC/alambique/commit/d404d838858c47b655adab06e761feb4e83928ec))
+* **replication:** add N/N-1 format negotiation ([f38571d](https://github.com/This-Is-NPC/alambique/commit/f38571dae5b389550b0a3bd79e0a10f573e5dd24))
+
+
+### Bug Fixes
+
+* **clone:** simplify feed cleanup and fix test ctx ([e2d49cc](https://github.com/This-Is-NPC/alambique/commit/e2d49ccdfcfcc6260c4581cc2f5e133580176324))
+* **crypto:** pin binary sizes and match sidecar returns ([e32fb93](https://github.com/This-Is-NPC/alambique/commit/e32fb93f00b773cf7e1d17041028e20ec3823cfc))
+* **ecto:** resolve Ecto 3.15 query AST types and lock deps ([aa69c96](https://github.com/This-Is-NPC/alambique/commit/aa69c96deacbecdc9d93fcb7f2aa788e7c42f05d))
+* **facts:** write memory before publishing cache ([c44dd57](https://github.com/This-Is-NPC/alambique/commit/c44dd578e45a46b7e947ef2ee3f298179709705a))
+* **move:** pre-hibernate catch-up and cutover retry ([3c5d4df](https://github.com/This-Is-NPC/alambique/commit/3c5d4dfbad0339322d7da16e11c09e5f57b8aa51))
+* **s3:** handle S3/R2 quirks and add compat suite ([6f6ebd7](https://github.com/This-Is-NPC/alambique/commit/6f6ebd7eaa9418382c39d11ae095900289cb0fb8))
+* **store:** harden breaker overload handling ([0a4d4b4](https://github.com/This-Is-NPC/alambique/commit/0a4d4b4ea633e5c8c775e9945c131f3ca20e4187))
+
 ## [0.19.0](https://github.com/This-Is-NPC/alambique/compare/v0.18.0...v0.19.0) (2026-11-27)
 
 
