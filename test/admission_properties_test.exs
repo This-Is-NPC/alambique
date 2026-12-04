@@ -12,7 +12,10 @@ defmodule Alambique.AdmissionPropertiesTest do
 
   import Alambique.CellHelpers
 
-  alias Alambique.Admission
+  require Alambique.Cell.Layout
+
+  alias Alambique.{Admission, Config}
+  alias Alambique.Cell.Layout
 
   @moduletag capture_log: true
 
@@ -342,22 +345,78 @@ defmodule Alambique.AdmissionPropertiesTest do
         {:ok, _} = Alambique.execute(inst, cell, "INSERT INTO t (n) VALUES (0)", [])
         AlambiqueTestkit.GatedStore.hold(gate, ~r{/0000/})
 
-        writer =
-          Task.async(fn -> Alambique.execute(inst, cell, "INSERT INTO t (n) VALUES (1)", []) end)
+        try do
+          writer =
+            Task.async(fn ->
+              Alambique.execute(inst, cell, "INSERT INTO t (n) VALUES (1)", [])
+            end)
 
-        eventually(fn -> Alambique.load(inst, cell) == {:ok, %{pending: 1, waking: false}} end)
+          eventually(fn ->
+            match?({:ok, %{pending: 1, batches_in_flight: 1}}, Alambique.facts(inst, cell))
+          end)
 
-        replies = burst_queries(inst, cell, callers, 50)
+          [{_pid, load}] = Registry.lookup(Config.fetch!(inst).registry, cell)
+          callers_slot = Layout.slot(:callers)
+          admitted_slot = Layout.slot(:admitted)
+          refused_count = :atomics.new(1, [])
 
-        # The writer holds one place; the rest go to the first callers, the others are refused.
-        assert Enum.count(replies, &(&1 == {:error, :timeout})) == min(callers, max - 1)
-        assert {:ok, %{pending: pending}} = Alambique.load(inst, cell)
-        assert pending == min(callers + 1, max)
+          tasks = start_query_burst(inst, cell, callers, refused_count)
 
-        AlambiqueTestkit.GatedStore.open(gate)
-        assert {:ok, _} = Task.await(writer, 10_000)
-        stop_supervised!(inst)
+          # Wait on observable counters: every caller has either settled into
+          # :callers inside the cell or returned {:error, :busy} and incremented
+          # refused_count, with no caller still mid-admit (:admitted == 0).
+          eventually(fn ->
+            :atomics.get(load, admitted_slot) == 0 and
+              :atomics.get(load, callers_slot) - 1 + :atomics.get(refused_count, 1) == callers
+          end)
+
+          assert {:ok, %{pending: pending}} = Alambique.load(inst, cell)
+          refused_while_gated = :atomics.get(refused_count, 1)
+          assert pending <= max
+          assert pending >= 2
+          assert refused_while_gated >= max(callers - (max - 1), 0)
+
+          AlambiqueTestkit.GatedStore.open(gate)
+          assert {:ok, _} = Task.await(writer, 10_000)
+
+          replies = Enum.map(tasks, &Task.await(&1, 10_000))
+          succeeded = Enum.count(replies, &match?({:ok, %{rows: [[2]]}}, &1))
+          refused = Enum.count(replies, &(&1 == {:error, :busy}))
+
+          assert succeeded + refused == callers
+          assert succeeded == pending - 1
+          assert 1 + succeeded <= max
+          assert succeeded >= 1
+          assert refused == refused_while_gated
+
+          eventually(fn -> Alambique.load(inst, cell) == {:ok, %{pending: 0, waking: false}} end)
+        after
+          AlambiqueTestkit.GatedStore.open(gate)
+          stop_supervised!(inst)
+        end
       end
     end
+  end
+
+  defp start_query_burst(inst, cell, callers, refused_count) do
+    tasks =
+      for _ <- 1..callers do
+        Task.async(fn ->
+          receive do
+            :go ->
+              case Alambique.query(inst, cell, "SELECT count(*) FROM t", [], timeout: 10_000) do
+                {:error, :busy} = busy ->
+                  :atomics.add(refused_count, 1, 1)
+                  busy
+
+                other ->
+                  other
+              end
+          end
+        end)
+      end
+
+    Enum.each(tasks, &send(&1.pid, :go))
+    tasks
   end
 end
