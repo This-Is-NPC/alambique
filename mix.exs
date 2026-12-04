@@ -100,6 +100,7 @@ defmodule Alambique.MixProject do
       {:telemetry, "~> 1.3"},
       {:rustler, "~> 0.38", runtime: false},
       {:broadway, "~> 1.1", optional: true},
+      {:ecto, "~> 3.12", optional: true},
       {:stream_data, "~> 1.1", only: :test},
       {:recon, "~> 2.5", only: :test},
       {:telemetry_poller, "~> 1.1", optional: true},

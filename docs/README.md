@@ -11,6 +11,7 @@ may also use the first.
 | [concepts.md](concepts.md) | What do cell, lease, epoch and segment mean? |
 | [how-to-run-a-first-cell.md](how-to-run-a-first-cell.md) | How do I run a first cell against a local store? |
 | [how-to-call-cells.md](how-to-call-cells.md) | How do I start an instance and call cells from my application? |
+| [how-to-use-ecto.md](how-to-use-ecto.md) | How do I use Ecto schemas, changesets and queries against cells? |
 | [storage-compatibility.md](storage-compatibility.md) | Which object stores pass the conditional-write tests? |
 | [how-to-discover-nodes.md](how-to-discover-nodes.md) | How do nodes find each other through the store? |
 | [how-to-swap-a-node.md](how-to-swap-a-node.md) | How do I replace a node with another one, and what do callers see meanwhile? |
