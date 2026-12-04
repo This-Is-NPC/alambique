@@ -520,12 +520,13 @@ defmodule Alambique.Replication.Replicator do
   end
 
   defp maybe_write_snapshot_sidecar(ctx, key, segment, info, {written, deadline, format}) do
-    unless Codec.enabled?(ctx) do
-      # An existing snapshot may be another writer's.
-      owner = if written == :ok, do: :ours, else: :verify
-      sidecar_ctx = Map.put(ctx, :format, format)
-      _ = Sidecar.write(sidecar_ctx, {key, Keys.snapshot_level()}, segment, info, deadline, owner)
-    end
+    _ =
+      unless Codec.enabled?(ctx) do
+        # An existing snapshot may be another writer's.
+        owner = if written == :ok, do: :ours, else: :verify
+        sidecar_ctx = Map.put(ctx, :format, format)
+        Sidecar.write(sidecar_ctx, {key, Keys.snapshot_level()}, segment, info, deadline, owner)
+      end
 
     :ok
   end
@@ -609,10 +610,11 @@ defmodule Alambique.Replication.Replicator do
 
     case put(ctx, {cell, key}, {body, segment}, meta, deadline, {:floor, floor_epoch}) do
       :ok ->
-        unless Codec.enabled?(ctx) do
-          sidecar_ctx = Map.put(ctx, :format, format)
-          _ = Sidecar.write(sidecar_ctx, {key, 0}, segment, info, deadline, :ours)
-        end
+        _ =
+          unless Codec.enabled?(ctx) do
+            sidecar_ctx = Map.put(ctx, :format, format)
+            Sidecar.write(sidecar_ctx, {key, 0}, segment, info, deadline, :ours)
+          end
 
         {:ok, txid}
 

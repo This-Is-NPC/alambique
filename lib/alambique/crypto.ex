@@ -189,7 +189,7 @@ defmodule Alambique.Crypto do
     do: {:error, {:decryption_failed, :truncated}}
 
   defp parse_key_id(rest, key_id_len) do
-    <<key_id::binary-size(key_id_len), wrap_iv::binary-size(@iv_len),
+    <<key_id::binary-size(^key_id_len), wrap_iv::binary-size(@iv_len),
       wrapped_dek::binary-size(@key_len), wrap_tag::binary-size(@tag_len),
       payload_iv::binary-size(@iv_len), payload_len::unsigned-big-64, tail::binary>> = rest
 
@@ -203,7 +203,7 @@ defmodule Alambique.Crypto do
         {:error, {:decryption_failed, :trailing_bytes}}
 
       true ->
-        <<ciphertext::binary-size(payload_len), payload_tag::binary-size(@tag_len)>> = tail
+        <<ciphertext::binary-size(^payload_len), payload_tag::binary-size(@tag_len)>> = tail
 
         {:ok,
          %{

@@ -127,7 +127,7 @@ defmodule Alambique.EncryptionTest do
   end
 
   defp flip_byte(bin, offset) do
-    <<prefix::binary-size(offset), byte::8, suffix::binary>> = bin
+    <<prefix::binary-size(^offset), byte::8, suffix::binary>> = bin
     <<prefix::binary, Bitwise.bxor(byte, 0xFF)::8, suffix::binary>>
   end
 
@@ -193,14 +193,13 @@ defmodule Alambique.EncryptionTest do
       refute inspect(plain_built) =~ "RAW_TOKEN_99"
 
       # repl_ctx attaches encryption and suppresses page_sidecar when enabled.
-      {:ok, location} = Alambique.Placement.locate(config, "cell-1")
+      location = %Alambique.Location{id: "default", store: ctx.store, prefix: "enc-cfg"}
       enc_ctx = Config.repl_ctx(config, location)
       assert enc_ctx.encryption == config.encryption
       assert enc_ctx.page_sidecar == nil
 
       off = Config.build(base_opts(ctx, lazy_restore: [page_sidecar: true]))
-      {:ok, loc_off} = Alambique.Placement.locate(off, "cell-1")
-      plain_repl = Config.repl_ctx(off, loc_off)
+      plain_repl = Config.repl_ctx(off, location)
       refute Map.has_key?(plain_repl, :encryption)
       assert plain_repl.page_sidecar == off.lazy_restore.verify_bytes
     end
