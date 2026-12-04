@@ -71,11 +71,16 @@ about it, and where the evidence is.
   ([how-to-operate-a-cell.md](how-to-operate-a-cell.md), step 13).
 - The page arena (`config :alambique, :page_arena`) works on Linux only. It
   reserves an address range with `mmap` at load (4 GiB by default, address
-  space and not memory). When the system refuses the range (a low `ulimit -v`,
-  a kernel that counts address space), or on another system, the library loads
-  without the arena and the freed page-cache memory stays in the process:
-  `page_arena_state` is 2 or 3 and the cost page's figures for it do not
-  apply. When the range is full the BEAM's allocators serve the blocks
+  space and not memory). When the system refuses the range on Linux (a low
+  `ulimit -v`, a kernel that counts address space), `page_arena_state` is `2`.
+  On non-Linux Unix hosts (or with settings the arena cannot use), the library
+  skips the reservation cleanly without logging a load error or a
+  `config_ignored` warning and sets `page_arena_state` to `3` (unsupported).
+  In both cases the library loads without the arena, freed page-cache memory
+  stays in the BEAM's allocators, and the cost page's figures for the arena do
+  not apply. Copy-on-write clones (`reflink`, `ioctl(FICLONE)`) are also
+  Linux-only and fall back to copying the database file on other Unix hosts.
+  When the range is full the BEAM's allocators serve the blocks
   (`page_arena_fallbacks`). Blocks allocated by a helper thread of
   `PRAGMA threads`, or through a shared cache (`cache=shared`), go to one
   region all connections share and release less

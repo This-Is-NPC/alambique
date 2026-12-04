@@ -4,10 +4,24 @@
 
 This page is for contributors. The rules for contributors and coding agents
 are in [AGENTS.md](../AGENTS.md); the architecture is in [design.md](design.md).
-Development uses the versions pinned in `mise.toml`: Erlang 28.5, Elixir 1.20.4
-and Rust 1.97.1. Run cargo from `native/alambique_nif`: its `.cargo/config.toml`
-builds SQLite with a page cache per connection, which the library refuses to
-load without, and cargo reads it only for a build started in that directory.
+Development and CI use the reproducible toolchain pinned in `mise.toml`:
+Erlang 28.5.0.7, Elixir 1.20.4-otp-28 and Rust 1.97.1. Those pins are separate
+from the library's minimum supported versions for downstream consumers, which
+are Elixir `~> 1.17` (`mix.exs`) and Rust 1.95
+(`native/alambique_nif/Cargo.toml`, set by `AtomicU64::try_update`). Run cargo
+from `native/alambique_nif`: its `.cargo/config.toml` builds SQLite with a page
+cache per connection, which the library refuses to load without, and cargo reads
+it only for a build started in that directory.
+
+Non-Linux Unix hosts (such as macOS or BSD) compile the native crate without
+the Linux-only `libc` dependency. At load time the page arena is skipped
+cleanly (`page_arena_state` is `3`, unsupported) without logging a load error,
+SQLite page-cache blocks fall back to the BEAM's allocators, and copy-on-write
+clones (`reflink`) fall back to file copies. CI runs on Linux (`ubuntu-latest`),
+and the Linux-only tests and tools assume Linux: the native page-arena tests
+(`arena::tests` and `alloc::tests`), the `/proc/self/fd` descriptor test in
+`lazy::tests`, the page-arena assertion in `test/native_options_test.exs` when
+the arena is enabled, `bench:stall`'s `Dthr` column and `scripts/load-case`.
 
 ```sh
 mise run test            # default suite, no external services

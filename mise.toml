@@ -1,3 +1,6 @@
+# Pinned reproducible development and CI toolchain. These are not the library's
+# minimum supported versions: those are declared in mix.exs (`elixir`) and
+# native/alambique_nif/Cargo.toml (`rust-version`).
 [tools]
 erlang = "28.5.0.7"
 elixir = "1.20.4-otp-28"
