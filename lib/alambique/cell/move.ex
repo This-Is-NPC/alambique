@@ -72,6 +72,13 @@ defmodule Alambique.Cell.Move do
   end
 
   @doc false
+  # Target-side best-effort delta catch-up before or during cutover.
+  @spec catch_up_local(atom, String.t(), pos_integer) :: :ok
+  def catch_up_local(name, cell, timeout_ms) do
+    best_effort_catch_up(name, cell, timeout_ms)
+  end
+
+  @doc false
   # Target-side Phase 2 cutover: catches up any delta segments committed during
   # Phase 1, then wakes the cell locally with 0 forwarding hops.
   @spec cutover_local(atom, String.t(), timeout, boolean) :: {node | nil, term}
@@ -97,7 +104,7 @@ defmodule Alambique.Cell.Move do
     :ok = maybe_pre_compact(move, owner_node)
 
     with :ok <- maybe_pre_warm(move) do
-      cutover(move)
+      cutover(move, max(move.config.routing.attempts, 3))
     end
   end
 
@@ -194,7 +201,7 @@ defmodule Alambique.Cell.Move do
     end
   end
 
-  defp dispatch_pre_warm(%{target: target, name: name, cell: cell, config: config}, budget) do
+  defp dispatch_pre_warm(%{target: target, name: name, cell: cell, config: config} = move, budget) do
     result =
       if target == node() do
         prewarm_local(name, cell, budget)
@@ -203,9 +210,38 @@ defmodule Alambique.Cell.Move do
       end
 
     case result do
-      {:ok, _info} -> :ok
-      {:error, _} = error -> error
+      {:ok, %{mode: :restore}} ->
+        maybe_pre_hibernate_catch_up(move)
+        :ok
+
+      {:ok, _info} ->
+        :ok
+
+      {:error, _} = error ->
+        error
     end
+  end
+
+  defp maybe_pre_hibernate_catch_up(
+         %{target: target, name: name, cell: cell, config: config} = move
+       ) do
+    case pre_warm_budget(move) do
+      budget when budget > 0 ->
+        if target == node() do
+          best_effort_catch_up(name, cell, budget)
+        else
+          erpc_catch_up(target, name, cell, budget, config.routing.slack_ms)
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp erpc_catch_up(target, name, cell, budget, slack_ms) do
+    :erpc.call(target, __MODULE__, :catch_up_local, [name, cell, budget], budget + slack_ms)
+  catch
+    _, _ -> :ok
   end
 
   defp erpc_prewarm(target, name, cell, budget, slack_ms) do
@@ -225,14 +261,28 @@ defmodule Alambique.Cell.Move do
 
   # Phase 2: hibernate on current owner, delta catch-up and wake on target
 
-  defp cutover(%{name: name, cell: cell} = move) do
+  defp cutover(%{name: name, cell: cell} = move, attempts) do
     with {:ok, hib_timeout} <- step_timeout(move.deadline),
          :ok <-
            Router.call(name, cell, hibernation(move.only_if_idle?, move.release_ms), hib_timeout),
          {:ok, wake_timeout} <- step_timeout(move.deadline) do
-      wake_on_target(move, wake_timeout)
+      finish_cutover(wake_on_target(move, wake_timeout), move, attempts)
     end
   end
+
+  defp finish_cutover({:ok, target} = ok, %{target: target}, _attempts), do: ok
+
+  defp finish_cutover({:error, {:owned, target}}, %{target: target} = move, _attempts) do
+    Membership.put_hint(move.config, move.cell, target)
+    {:ok, target}
+  end
+
+  defp finish_cutover({:error, {:owned, _other}}, %{only_if_idle?: false} = move, attempts)
+       when attempts > 1 do
+    cutover(move, attempts - 1)
+  end
+
+  defp finish_cutover(other, _move, _attempts), do: other
 
   defp wake_on_target(
          %{target: target, name: name, cell: cell, config: config} = move,
