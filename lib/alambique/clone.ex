@@ -218,10 +218,7 @@ defmodule Alambique.Clone do
     UPDATE _alambique_feed_state SET published_txid = 0, last_time = 0
     """
 
-    with :ok <- Db.writable_script(conn, sql),
-         :ok <- Sqlite.checkpoint(conn) do
-      :ok
-    end
+    with :ok <- Db.writable_script(conn, sql), do: Sqlite.checkpoint(conn)
   end
 
   defp capture_snapshot(job, restored) do
