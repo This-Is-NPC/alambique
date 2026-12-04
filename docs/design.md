@@ -124,15 +124,23 @@ on with SQLite's default.
 - **Failures.** A failed `put` may have been applied. A store that raises
   becomes a failed request.
 - **Circuit breaker.** Two states per location, shared by its cells, with the
-  same settings (`breaker:`). The default state guards segments, snapshots,
-  leases, markers and listings. The feed state guards the puts and heads of
-  the feed sender (§13). After a run of store failures a state answers
-  `:store_unavailable` and lets one probe through after a cool-down. A store
-  that fails only for feed objects opens the feed state: the sender waits and
-  retries, and commits and reads go on. A store that fails for everything
+  same settings (`breaker:`), each stored lock-free in an `:atomics` array. The
+  default state guards segments, snapshots, leases, markers and listings. The
+  feed state guards the puts and heads of the feed sender (§13). After a run of
+  store failures a state answers `:store_unavailable` and lets one probe
+  through after a cool-down. Local overload — pool waits, pool unavailability
+  or pool supervisor exits (`Store.Crash`), failures before starting connect or
+  send (`:queued`, `:checked_out`), and deadline kills after a non-5xx response
+  has already been received (`:received`, `Store.Phase`) — is classified as
+  `:local` and neither counts nor resets the run. Each state packs the bounded
+  `first_failure` of the current streak and `opened_by` of the trip into atomic
+  slots, cleared on success or close, and exposes them in
+  `Alambique.breaker_status/1` and `[:alambique, :store, :breaker, :open]`. A
+  store that fails only for feed objects opens the feed state: the sender waits
+  and retries, and commits and reads go on. A store that fails for everything
   opens both, so the sender does not keep asking a store that is down. Lease
-  renewals bypass both. The consumer (`Alambique.Feed.read/3`, `prune/2`)
-  uses no breaker. A state is told apart in events by `class` (`:default` or
+  renewals bypass both. The consumer (`Alambique.Feed.read/3`, `prune/2`) uses
+  no breaker. A state is told apart in events by `class` (`:default` or
   `:feed`) and in `Alambique.breaker_status/1` by the `feed` entry.
 
 - **Ranged reads.** The metadata of a `get_range` carry the ETag of the object
