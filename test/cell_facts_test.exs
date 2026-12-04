@@ -28,8 +28,8 @@ defmodule Alambique.CellFactsTest do
 
   @publish_order ~w(txid acked_txid batches_in_flight parked feed_published feed_sent
                     feed_cleaned feed_backlog feed_capped feed_reader_open lease_epoch
-                    lease_expires_at cache hydrating cache_used schema_used stmt_used
-                    lookaside_used process_bytes)a
+                    lease_expires_at cache_used schema_used stmt_used lookaside_used
+                    process_bytes hydrating cache)a
 
   setup do
     on_exit(&CrashPoints.reset/0)
@@ -150,7 +150,7 @@ defmodule Alambique.CellFactsTest do
       end
     end
 
-    test "the cell writes the newest TXID first and the memory last", env do
+    test "the cell writes the newest TXID first, memory before cache, and cache last", env do
       inst = start_instance(env, migrations: @schema, compaction: false)
       cell = unique_cell()
       assert {:ok, _} = Alambique.execute(inst, cell, @write)
@@ -159,14 +159,15 @@ defmodule Alambique.CellFactsTest do
 
       trace(Facts, :put, 3, cell_pid)
       assert {:ok, _} = Alambique.query(inst, cell, "SELECT 1")
-      puts = traced(cell_pid, :put, fn names -> :process_bytes in names end)
+      puts = traced(cell_pid, :put, fn names -> :cache in names end)
 
-      # The last group is the publish after the call, with the memory.
+      # The last group is the publish after the call, with the memory before :cache.
       last = puts |> Enum.with_index() |> Enum.filter(&(elem(&1, 0) == :txid)) |> List.last()
       assert Enum.drop(puts, elem(last, 1)) == @publish_order
     end
 
-    test "a reader reads the acknowledged TXID before the newest one", env do
+    test "a reader reads the acknowledged TXID before the newest one and cache before cache_used",
+         env do
       inst = start_instance(env, migrations: @schema, compaction: false)
       cell = unique_cell()
       assert {:ok, _} = Alambique.execute(inst, cell, @write)
@@ -183,8 +184,13 @@ defmodule Alambique.CellFactsTest do
       send(reader.pid, :go)
       await(reader)
 
-      gets = traced(reader.pid, :get, fn names -> :txid in names and :acked_txid in names end)
+      gets =
+        traced(reader.pid, :get, fn names ->
+          :txid in names and :acked_txid in names and :cache in names and :cache_used in names
+        end)
+
       assert Enum.find_index(gets, &(&1 == :acked_txid)) < Enum.find_index(gets, &(&1 == :txid))
+      assert Enum.find_index(gets, &(&1 == :cache)) < Enum.find_index(gets, &(&1 == :cache_used))
     end
 
     # Calls of `module.fun/arity` made by `pid` reach this process as trace messages.
@@ -360,6 +366,42 @@ defmodule Alambique.CellFactsTest do
       restored = facts!(inst, cell)
       assert restored.cache == :full
       assert restored.cache_used > shrunk.cache_used
+    end
+
+    test "a tight concurrent reader never sees :shrunk with pre-shrink cache_used", env do
+      inst =
+        start_instance(env,
+          migrations: @schema,
+          awake: [cache_kib: 512, idle_cache_after_ms: 100, idle_cache_kib: 16],
+          idle_timeout_ms: 60_000
+        )
+
+      cell = unique_cell()
+      assert {:ok, _} = Alambique.execute(inst, cell, @fill)
+
+      for _ <- 1..5 do
+        assert {:ok, %{rows: [[4000]]}} = Alambique.query(inst, cell, @scan)
+        full = facts!(inst, cell)
+        assert full.cache == :full
+        assert full.cache_used > 300_000
+
+        # Poll continuously without sleeping so any window between :cache and
+        # :cache_used updates would be caught on the very first :shrunk read.
+        deadline = System.monotonic_time(:millisecond) + 5_000
+        shrunk = poll_until_shrunk(inst, cell, deadline)
+        assert shrunk.cache == :shrunk
+        assert shrunk.cache_used < full.cache_used / 2
+      end
+    end
+  end
+
+  defp poll_until_shrunk(inst, cell, deadline) do
+    f = facts!(inst, cell)
+
+    cond do
+      f.cache == :shrunk -> f
+      System.monotonic_time(:millisecond) > deadline -> flunk("cell cache did not shrink in time")
+      true -> poll_until_shrunk(inst, cell, deadline)
     end
   end
 
