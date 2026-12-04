@@ -22,6 +22,7 @@ may also use the first.
 | [how-to-manage-the-bucket.md](how-to-manage-the-bucket.md) | What does Alambique delete from the bucket, and how do I change how long old data stays? |
 | [how-to-recover-from-disaster.md](how-to-recover-from-disaster.md) | How do I bring the cells back on a new node when only the bucket is left? |
 | [how-to-configure-the-s3-store.md](how-to-configure-the-s3-store.md) | How do I point the S3 store at AWS or a compatible server, with static or renewing credentials? |
+| [how-to-encrypt-cells.md](how-to-encrypt-cells.md) | How do I encrypt cell segments and snapshots with per-cell keys, rotate keys and crypto-shred cells? |
 | [how-to-rewind-a-cell.md](how-to-rewind-a-cell.md) | How do I undo what a cell did after a point in time? |
 | [how-to-clone-a-cell.md](how-to-clone-a-cell.md) | How do I clone a cell into a new independent cell? |
 | [how-to-query-across-cells.md](how-to-query-across-cells.md) | How do I run read-only SQL over many cells without waking them? |

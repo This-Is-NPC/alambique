@@ -87,8 +87,9 @@ metadata of each object it fetches.
 
 The other metadata keys are `node` (the writer), `format` (the negotiated
 storage format version as a decimal integer; objects without it count as
-version `1`), `ts` (the stamp of the newest state in the file, as in the
-header) and, on snapshots, `created` (when the object was written, used by
+version `1`), `enc` (`"aead-v1"` when client-side encryption is enabled; absent
+for plaintext objects), `ts` (the stamp of the newest state in the file, as in
+the header) and, on snapshots, `created` (when the object was written, used by
 retention's grace period). A reader that finds no `ts` on a snapshot reads the
 header.
 
@@ -160,6 +161,65 @@ before their sidecars (`x.ltx` before `x.ltx.pages`). A sidecar whose file is
 not in the listing is an orphan: retention marks it with the deletion grace.
 The cleanup of a moved cell removes the sidecars with their files.
 
+## Authenticated encryption envelope
+
+When `:encryption` is enabled (`Alambique.KeyProvider`; guide in
+[how-to-encrypt-cells.md](how-to-encrypt-cells.md)), `Alambique.Replication.Codec`
+seals every cell segment and snapshot key
+(`<prefix>/cells/<cell>/<4hex>/<16hex>-<16hex>.ltx`) with `Alambique.Crypto`
+before upload and sets object metadata `"enc" => "aead-v1"`. Control objects
+(leases, markers, schema index, manifests) and non-cell keys are passed through
+unencrypted.
+
+Each sealed object uses OTP `:crypto` AES-256-GCM with a fresh random 32-byte
+Data Encryption Key (DEK) wrapped under the cell's active 32-byte Key Encryption
+Key (KEK) and two independent random 96-bit nonces (`wrap_iv` and `payload_iv`).
+All integer lengths are unsigned big-endian:
+
+| Field | Size | Description |
+| --- | --- | --- |
+| `magic` | 6 bytes | ASCII `"ALMENC"` |
+| `version` | 1 byte | Envelope format version (`1`) |
+| `key_id_len` | 2 bytes | Unsigned 16-bit byte length of `key_id` (`1..1024`) |
+| `key_id` | `key_id_len` bytes | Opaque key identifier returned by `Alambique.KeyProvider.fetch_key/2` |
+| `wrap_iv` | 12 bytes | Random 96-bit nonce for DEK wrapping |
+| `wrapped_dek` | 32 bytes | AES-256-GCM ciphertext of the 32-byte random DEK |
+| `wrap_tag` | 16 bytes | 128-bit GCM authentication tag for `wrapped_dek` |
+| `payload_iv` | 12 bytes | Random 96-bit nonce for payload encryption |
+| `payload_len` | 8 bytes | Unsigned 64-bit byte length of `ciphertext` |
+| `ciphertext` | `payload_len` bytes | AES-256-GCM ciphertext of the LTX segment or snapshot bytes |
+| `payload_tag` | 16 bytes | 128-bit GCM authentication tag for `ciphertext` |
+
+Fixed envelope overhead is `105 + key_id_len` bytes.
+
+**AAD bindings.** Both GCM operations bind the ciphertext to its cell and object
+key with NUL-delimited Additional Authenticated Data:
+
+- **Wrap AAD:** `cell_id <> <<0>> <> object_key <> <<0>> <> "wrap"`
+- **Payload AAD:** `cell_id <> <<0>> <> object_key <> <<0>> <> key_id`
+
+**Validation and decode policy (`Alambique.Crypto` and `Alambique.Replication.Codec`).**
+
+- `Alambique.Crypto.open/4` rejects bad magic or out-of-range `key_id_len`
+  (`:invalid_header`), unknown version bytes (`{:unsupported_version, byte}`),
+  short input (`:truncated`), extra bytes (`:trailing_bytes`), DEK unwrap or
+  wrap-AAD mismatch (`:dek_unwrap_failed`), and payload or payload-AAD mismatch
+  (`:payload_auth_failed`), returning `{:error, {:decryption_failed, reason}}`.
+- `Codec.decode/5` rejects unknown `"enc"` metadata values with
+  `{:error, {:decryption_failed, {:unsupported_encryption, value}}}` and rejects
+  `"enc" => "aead-v1"` metadata on non-`ALMENC` bytes with
+  `{:error, {:decryption_failed, :invalid_header}}`.
+- Plaintext objects (neither `ALMENC` magic nor `"enc"` metadata) are accepted
+  when `allow_plaintext: true` (the default) and rejected with
+  `{:error, {:unencrypted_object, key}}` when `allow_plaintext: false`.
+- When `:encryption` is disabled, any encrypted object (detected by `ALMENC`
+  magic or `"enc"` metadata) fails with
+  `{:error, {:decryption_failed, :encryption_not_configured}}`.
+- Because `payload_tag` authenticates the full object, encrypted instances
+  disable lazy ranged restores (`Alambique.Replication.Restore` clears `:lazy`,
+  and `Objects.fetch_range/6` fetches and authenticates the full object before
+  slicing) and suppress page-hash sidecars (`page_sidecar: nil`).
+
 ## Versioning and rolling compatibility
 
 Alambique enforces an **N / N-1** storage format compatibility contract so
@@ -178,21 +238,25 @@ the running release:
 | `sidecar_version/0` | `1` | Page-hash sidecar version (`ALPH` magic, version byte `1`). |
 | `features` | `[:page_sidecar, :pipeline]` | Optional capabilities negotiated across cluster members. |
 
-**Write negotiation.** `Format.negotiate/1` intersects the readable/writable
-ranges and feature flags of every cluster member (`Alambique.Membership.write_format/1`,
-design §8):
+**Write negotiation.** `Format.negotiate/1` computes `min_readable` (the highest
+`min_read_version` across all peers) and `max_writable` (the lowest
+`min(version, max_read_version)` across all peers), intersects feature flags,
+and takes the lowest integer `sidecar_version` when every peer supports
+`:page_sidecar`. `Alambique.Membership.write_format/1` and
+`Alambique.Membership.supports?/2` expose the cached result (design §8), and
+`Format.resolve_write/1` validates it before `Replicator` encodes a segment:
 
-- When all members run version N, writers emit format `2` and enable optional
-  features (`:page_sidecar`, `:pipeline`).
+- When all members run version N, writers emit `"format" => "2"` and enable
+  optional features (`:page_sidecar`, `:pipeline`).
 - When an N-1 peer or a legacy peer without `:format` advertisement joins
   `:members`, the negotiated write format drops to `1` and drops features not
   supported by every peer (such as `:page_sidecar`), keeping LTX v3 segments
   readable by N-1 nodes. When all N-1 peers leave, the cluster converges back
   to `2`.
-- When members span a gap wider than one release (no overlapping readable and
-  writable version) or disagree on `ltx_version`, negotiation returns
-  `{:error, {:incompatible_format, ...}}` and `Replicator` refuses writes under
-  that result.
+- When members span a gap wider than one release (`min_readable > max_writable`)
+  or disagree on `ltx_version`, negotiation returns
+  `{:error, {:incompatible_format, %{reason: :version_gap | :ltx_version_mismatch, ...}}}`
+  and `Replicator` refuses writes under that result.
 
 **Read validation.** Before decoding a segment or snapshot, `Restore` validates
 both the `"format"` object metadata (`Format.validate_meta/1`, treating absent
@@ -200,10 +264,10 @@ both the `"format"` object metadata (`Format.validate_meta/1`, treating absent
 Unsupported future versions (such as N+2 metadata or non-`LTX1` magic) fail
 immediately with `{:error, {kind, key, {:unsupported_format, ...}}}` without
 falling back to an older chain. Before staging a page-hash sidecar, `Restore`
-checks the header and version byte (`Sidecar.validate/1`); an unsupported
-sidecar version is rejected with `{:unsupported_sidecar_version, ...}` on
-`[:alambique, :replication, :sidecar]` and the restore falls back to verifying
-the LTX object whole.
+checks the header and version byte (`Format.validate_sidecar/1` via
+`Sidecar.validate/1`); an unsupported sidecar version is rejected with
+`{:unsupported_sidecar_version, ...}` on `[:alambique, :replication, :sidecar]`
+and the restore falls back to verifying the LTX object whole.
 
 ### Deviations from upstream
 
@@ -342,6 +406,9 @@ checksum chain it validates. Two limits remain:
   checksums, which the NIF and the lazy restore need (see "Deviations from
   upstream"). Alambique does not read a Litestream replica of a database it
   did not write.
+- Litestream reads unencrypted LTX objects only. Replicas written with
+  `:encryption` enabled are wrapped in `ALMENC` envelopes and must be restored
+  through Alambique (or decrypted with `Alambique.Crypto.open/4` first).
 
 Not tested: Litestream's other commands (`ltx`, `litestream replicate` into a
 prefix Alambique owns), timestamp restores (`-timestamp`, which reads the

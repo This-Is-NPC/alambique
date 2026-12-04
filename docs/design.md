@@ -11,7 +11,11 @@ A **cell** is one SQLite database in its own file, named by a cell id. It is
 has no process, file or timer.
 
 An **instance** (`{Alambique, opts}`) with the same name and placement serves
-the same cells on each node (§18).
+the same cells on each node (§18). `Alambique.Config.Presets` (`:preset`:
+`:high_density`, `:low_latency`, `:low_memory`) and `Alambique.Config.Budget`
+(`:memory_budget_bytes`, `:disk_budget_bytes`) layer opinionated defaults and
+derived node caps between base defaults and explicit options
+([cost-of-a-cell.md](cost-of-a-cell.md), section 5).
 
 **Data directory.** `:data_dir` belongs to one live instance. The start takes an
 exclusive `flock` on `<data_dir>/lock`, so a second instance is refused
@@ -22,6 +26,10 @@ exclusive `flock` on `<data_dir>/lock`, so a second instance is refused
 - `alambique`: the Elixir library. `native/alambique_nif`: a Rust crate, loaded
   through Rustler. It bundles SQLite and its VFS (§16), and does WAL reading,
   LTX work and checksums.
+- `Alambique.Ecto` (optional, compiled when `:ecto` is present): compiles
+  `Ecto.Query` ASTs and `Ecto.Schema`/`Ecto.Changeset` CRUD directly to
+  parameterized SQLite statements run through `Alambique` or `Alambique.Tx`,
+  without `ecto_sql` or pools ([how-to-use-ecto.md](how-to-use-ecto.md)).
 
 All network I/O, including S3 requests, runs in Elixir through the store
 behaviour (§3).
@@ -265,6 +273,13 @@ newest commit that changed pages. `Alambique.position/3` returns it.
 covering chain in TXID order. The chain must be contiguous, checksums must
 match, and epochs must not decrease. Restore never returns an older state; it
 fails with a gap or a truncated history.
+
+**Format versioning.** `Alambique.Replication.Format` enforces an N / N-1
+storage format contract across rolling upgrades: writers attach the
+cluster-negotiated `"format"` metadata version and feature set (§8), and
+restores validate object metadata, LTX magic, and sidecar headers before
+decoding
+([segment-format.md](segment-format.md#versioning-and-rolling-compatibility)).
 
 **Invariants.**
 
@@ -545,9 +560,15 @@ Each cell has one owner node at a time. Routing finds that node.
   releases the leases of the awake cells. Two instances over one store
   also hand cells over through the lease alone
   ([how-to-swap-a-node.md](how-to-swap-a-node.md)).
-- **Move.** `move/4` hibernates the cell on its owner and wakes it on
-  the target. With `only_if_idle: true` it answers `{:error, :busy}`
-  while calls are pending.
+- **Move.** `Alambique.Cell.Move` (`move/4`) performs a two-phase handoff by
+  default: while the current owner keeps serving, Phase 1 runs best-effort tail
+  pre-compaction (`pre_compact: true`) on the owner and pre-warms the target's
+  local cache (`pre_warm: true`, `pre_warm_timeout_ms:`) from the store with a
+  delta catch-up; Phase 2 hibernates the owner, catches up any remaining deltas
+  on the target, and wakes the cell there. A pre-warm failure or timeout aborts
+  without disturbing the owner. With `only_if_idle: true` it answers
+  `{:error, :busy}` while calls are pending; `pre_compact: false` and
+  `pre_warm: false` fall back to direct hibernate-then-wake.
 
 ## 9. Compaction and retention
 
@@ -1215,6 +1236,16 @@ the target had not published are published again with their original ids, so
 consumers deduplicate by id.
 
 **Limit: memory.** The whole database is held in memory.
+
+**Clone (`Alambique.Clone`).** `Alambique.clone/4` branches a new independent
+cell from a source cell's replicated chain (`:latest`, `{:txid, n}`, or
+`{:at, ms}`) without waking, fencing, or hibernating the source. It restores the
+source into a disposable `<data_dir>/work/clone-*` directory, clears
+`_alambique_feed` rows, captures a consolidated TXID 1 / epoch 1 snapshot,
+claims the target lease with `If-None-Match: *` (refusing existing targets with
+`:already_exists`), writes the snapshot and schema index entry, and releases
+the lease so any member can wake the clone immediately. Guide:
+[how-to-clone-a-cell.md](how-to-clone-a-cell.md).
 
 ## 21. Read replicas
 

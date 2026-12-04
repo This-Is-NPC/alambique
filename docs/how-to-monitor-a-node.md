@@ -62,7 +62,7 @@ means chart it and look when something else fires.
 
 | Signal | Limit | Source |
 | --- | --- | --- |
-| `[:alambique, :store, :breaker, :open]`, or `Alambique.breaker_status/1` not `:closed` (also its `feed` entry) | Page on any open breaker. `class: :feed` is a store that fails for the objects of the change feed only: writes go on and the feed falls behind. One that opens again with `reason: :probe_failed` is a store that stays down. | The breaker opens after `breaker: [failures: 5]` failures in a row and waits `cooldown_ms: 5_000` before one probe (`config.ex`). |
+| `[:alambique, :store, :breaker, :open]`, or `Alambique.breaker_status/1` not `:closed` (also its `feed` entry) | Page on any open breaker. `class: :feed` is a store that fails for the objects of the change feed only: writes go on and the feed falls behind. One that opens again with `reason: :probe_failed` is a store that stays down. Inspect `:first_failure` and `:opened_by` to see what started the streak and what tripped it. | The breaker opens after `breaker: [failures: 5]` failures in a row and waits `cooldown_ms: 5_000` before one probe (`config.ex`). |
 | `[:alambique, :store, :failure]` with `counted: true`, by `reason` | Page when the rate does not return to zero. `{:http, 5xx}`, `:timeout_recv` and `:transport` point at the store or the network. | `breaker: [failures: 5]`; the reasons are in [telemetry.md](telemetry.md), Store events. |
 | `[:alambique, :store, :failure]` with `counted: false` (`reason: :local`) | Watch. A sustained rate means the node is overloaded, not the store: its pool of connections is full. | `Store.S3` `pool_size` (default 256); [how-to-configure-the-s3-store.md](how-to-configure-the-s3-store.md) |
 | `[:alambique, :store, :too_large]`, `size`, `max`, `key` | Page on any. An object was over its cap and was refused before it was read. It is not a store failure and does not open the breaker. A restore or a lease read that hits it fails. Check `key`: a corrupt or foreign object, or a cell that outgrew `max_object_bytes`. | `read_limits: [max_object_bytes: 1_073_741_824, max_control_bytes: 16_777_216]` |
@@ -73,6 +73,45 @@ means chart it and look when something else fires.
 A store that fails for longer than the lease deadline costs the node its cells:
 the leases are lost and the cells stop. A store that recovers before then costs
 none, because lease renewals bypass the breaker.
+
+**Diagnosing a tripped breaker.** Call `Alambique.breaker_status(instance)` (or
+read the metadata of `[:alambique, :store, :breaker, :open]`) to see what caused
+the streak without digging through failure logs:
+
+```elixir
+Alambique.breaker_status(MyApp.Cells)
+```
+
+```elixir
+%{
+  "default" => %{
+    state: :open,
+    since_ms: 1_760_000_000_000,
+    failures: 5,
+    first_failure: %{reason: :timeout_connect, class: :timeout, operation: :put},
+    opened_by: %{reason: {:http, 503}, class: :http, operation: :get},
+    feed: %{state: :closed, since_ms: 1_759_999_000_000, failures: 0}
+  }
+}
+```
+
+Both the default state and the nested `:feed` state expose `:first_failure`
+(present whenever `failures > 0`, naming the counted failure that started the
+current streak) and `:opened_by` (present while `:state` is `:open` or
+`:half_open`, naming the counted failure that opened or reopened the breaker).
+Each map carries:
+
+- `:reason` — `{:http, status}` (5xx), `:timeout_recv`, `:timeout_connect`,
+  `:transport`, or `:crashed`.
+- `:class` — `:http`, `:timeout`, `:transport`, or `:crash`.
+- `:operation` — `:put`, `:get`, `:head`, `:get_range`, `:list`, `:delete`, or
+  `nil`.
+
+Comparing `:first_failure` with `:opened_by` distinguishes an initial network or
+connect stall from a subsequent 5xx or failed probe. Both keys are omitted once
+a success resets the streak or closes the breaker. Local node overload (pool
+checkout waits or kills before network I/O, classified as `:local`) never counts
+toward the breaker and never appears in `:first_failure` or `:opened_by`.
 
 ### Leases
 
