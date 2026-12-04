@@ -8,9 +8,12 @@ This guide stands alone. The module documentation of `Alambique.Store.S3`
 describes every option. The guarantees the store must give are in
 [storage-compatibility.md](storage-compatibility.md).
 
-The project tests the store against SeaweedFS. The AWS paths (derived
-endpoint, session token, renewing credentials) are tested against a stub of
-the HTTP client. AWS S3 itself is not part of the test runs.
+The project tests the store against SeaweedFS in CI. AWS S3 and Cloudflare R2
+protocol paths (derived endpoints, virtual-hosted style, `region: "auto"`,
+session tokens, renewing credentials, `409 ConditionalRequestConflict`,
+`404 NoSuchKey` on `If-Match`, weak ETag normalization) are tested against an
+in-process HTTP stub, and an opt-in `:cloud_s3` suite (`test/s3_cloud_compat_test.exs`)
+validates real cloud buckets. Live AWS S3 and R2 accounts are not run in CI.
 
 ## Prerequisites
 
@@ -54,9 +57,23 @@ it. For the virtual-hosted style (`https://my-bucket.s3.eu-west-1.amazonaws.com/
 set `path_style: false`. The bucket name must then have no dots, because a
 dotted name does not match the AWS certificate.
 
-## 2. A compatible server
+## 2. Cloudflare R2 or another S3-compatible server
 
-Set `:endpoint`. The region is only used for signing, so the default is fine.
+Set `:endpoint`. For Cloudflare R2, set `region: "auto"` and point `:endpoint`
+at your account endpoint:
+
+```elixir
+s3_config = %{
+  endpoint: "https://<account-id>.r2.cloudflarestorage.com",
+  bucket: "my-bucket",
+  region: "auto",
+  access_key_id: System.fetch_env!("R2_ACCESS_KEY_ID"),
+  secret_access_key: System.fetch_env!("R2_SECRET_ACCESS_KEY")
+}
+```
+
+For SeaweedFS or MinIO, set `:endpoint` to the server URL (the default region
+`"us-east-1"` works for signing):
 
 ```elixir
 s3_config = %{
@@ -67,7 +84,8 @@ s3_config = %{
 }
 ```
 
-Expected result: the store sends requests to `http://127.0.0.1:18333/my-bucket/<key>`.
+Expected result: requests go to `<endpoint>/my-bucket/<key>` (or
+`https://my-bucket.<host>/<key>` with `path_style: false`).
 
 ## 3. Temporary credentials
 
@@ -88,8 +106,9 @@ The store caches the result. It calls the function again when:
 
 - the expiry is less than `:credentials_refresh_margin_ms` away (default `300_000`);
 - the function gave no expiry and `:credentials_ttl_ms` (default `300_000`) have passed;
-- a request is answered `ExpiredToken` with status 400 or 403. The request is
-  sent once more with the new credentials. A second refusal is the result.
+- a request is answered `ExpiredToken` or `TokenRefreshRequired` with status
+  400 or 403. The request is sent once more with the new credentials. A second
+  refusal is the result.
 
 Pass a stable function, such as `&MyApp.AwsCredentials.fetch/0`. The cache is
 keyed by the function, so a new closure for each config adds a cache entry

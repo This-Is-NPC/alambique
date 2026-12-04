@@ -1,9 +1,15 @@
 # Storage compatibility
 
 Alambique needs atomic conditional writes on the store: `If-None-Match: *`
-and `If-Match`, with HTTP 412 on failure. The shared contract suite
+and `If-Match`, with failure reported as HTTP 412 (or AWS S3's HTTP 409
+`ConditionalRequestConflict` on concurrent conditional writes, and HTTP 404
+`NoSuchKey` on an `If-Match` write to a missing key). `Alambique.Store.S3`
+normalizes all three to `{:error, :precondition_failed}` so lease fencing and
+the circuit breaker handle them uniformly. The shared contract suite
 (`Alambique.StoreContract`) checks this against the in-memory store and,
-under the `:seaweedfs` tag, against a real server.
+under the `:seaweedfs` tag, against a real server; `test/s3_cloud_compat_test.exs`
+checks AWS S3 and Cloudflare R2 protocol quirks against an in-process HTTP stub
+and provides an opt-in `:cloud_s3` live suite for real cloud buckets.
 
 At every start the instance checks this on a scratch object under each
 store's prefix (`<prefix>/store-check/<random>`, four puts and a delete, then
@@ -106,7 +112,54 @@ disappear before their objects, and the objects would stay.
 object lock are features of its S3 gateway; which of them 4.48 supports, and
 how it lists versions and honors filters, is not verified here.
 
-## Other stores
+## Provider compatibility matrix
 
-SeaweedFS is the only store Alambique is tested and supported on. AWS S3 and
-Cloudflare R2 have not been run, so they are not supported.
+| Provider | CI status | Notes |
+| --- | --- | --- |
+| SeaweedFS 4.48 (`chrislusf/seaweedfs:4.48`) | **Tested in CI** (`:seaweedfs`) | Full `Alambique.StoreContract`, conditional write races, lazy restore, compaction, and bucket versioning tests run in CI. |
+| AWS S3 | **Stub-tested in CI; opt-in live suite** (`:cloud_s3`) | Derived regional endpoints, virtual-hosted (`path_style: false`) and path-style URLs, SigV4 signing, STS `ExpiredToken` / `TokenRefreshRequired` renewal, HTTP 409 `ConditionalRequestConflict`, HTTP 404 `NoSuchKey` on `If-Match`, ranged `GET` with `If-Match`, and encrypted versioned-bucket lifecycles are covered by stub tests. Live AWS S3 accounts are not run in CI; run `mix test --only cloud_s3 test/s3_cloud_compat_test.exs` against your bucket before production use. |
+| Cloudflare R2 | **Stub-tested in CI; opt-in live suite** (`:cloud_s3`) | Custom endpoint (`https://<account-id>.r2.cloudflarestorage.com`), `region: "auto"`, weak/padded ETag normalization (`W/"..."`), conditional writes, and ranged `GET` with `If-Match` are covered by stub tests. Live R2 accounts are not run in CI; run `mix test --only cloud_s3 test/s3_cloud_compat_test.exs` against your bucket before production use. |
+
+## Required IAM and bucket permissions
+
+Alambique only issues object-level S3 calls under `<prefix>/`:
+
+- `s3:ListBucket` (scoped with `s3:prefix` matching `<prefix>/*`)
+- `s3:GetObject` (on `arn:aws:s3:::<bucket>/<prefix>/*`)
+- `s3:PutObject` (on `arn:aws:s3:::<bucket>/<prefix>/*`)
+- `s3:DeleteObject` (on `arn:aws:s3:::<bucket>/<prefix>/*`)
+
+No bucket-administration permissions (`CreateBucket`, `PutBucketVersioning`,
+`PutLifecycleConfiguration`) are required at runtime. On Cloudflare R2, an API
+token with **Object Read & Write** scoped to the target bucket provides the
+equivalent permissions.
+
+For safe lifecycle rules on AWS S3 and Cloudflare R2 with bucket versioning
+enabled:
+
+- **Noncurrent version expiration:** expire noncurrent versions after at least
+  `deletion_grace_ms` plus your operator recovery window. Optionally add a
+  shorter noncurrent expiration rule targeting `<prefix>/cells/*/lease` because
+  lease objects are overwritten on every renewal.
+- **Incomplete multipart uploads:** abort incomplete multipart uploads after
+  1–7 days.
+- **Current objects:** never add an age-based expiration rule on current objects
+  under `<prefix>/cells/` or `<prefix>/trash/`.
+
+## Running the opt-in cloud suite
+
+To verify a real AWS S3 or Cloudflare R2 bucket against `Store.Conformance`,
+concurrent conditional write races, ranged `If-Match` reads, pagination, and an
+encrypted cell lifecycle:
+
+```sh
+ALAMBIQUE_CLOUD_S3_BUCKET=my-bucket \
+ALAMBIQUE_CLOUD_S3_REGION=us-east-1 \
+ALAMBIQUE_CLOUD_S3_ACCESS_KEY_ID=... \
+ALAMBIQUE_CLOUD_S3_SECRET_ACCESS_KEY=... \
+mix test --only cloud_s3 test/s3_cloud_compat_test.exs
+```
+
+For Cloudflare R2, also set `ALAMBIQUE_CLOUD_S3_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com`
+and `ALAMBIQUE_CLOUD_S3_REGION=auto`. Every test writes under a unique
+`alambique-cloud-compat/<random>/` prefix and deletes its objects on exit.
