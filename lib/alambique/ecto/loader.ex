@@ -17,7 +17,8 @@ if Code.ensure_loaded?(Ecto) do
             | {:map, [{term, projection}]}
 
     @doc "Decodes all rows in a query result according to `projection`."
-    @spec load_rows(%{rows: [[term]]}, projection) :: {:ok, [term]} | {:error, term}
+    @spec load_rows(%{required(:rows) => [[term]], optional(atom) => term}, projection) ::
+            {:ok, [term]} | {:error, term}
     def load_rows(%{rows: rows}, projection) do
       do_load_rows(rows, projection, [])
     end
