@@ -32,6 +32,8 @@ defmodule Alambique.Router do
     Telemetry
   }
 
+  alias Alambique.Cell.Move
+
   # `idempotent?` marks a write that may be repeated when the outcome of a
   # forwarded call is unknown (design §8).
   @spec call(atom, String.t(), term, timeout | nil, boolean) :: term
@@ -193,41 +195,8 @@ defmodule Alambique.Router do
     end
   end
 
-  @spec move(atom, String.t(), node, timeout | nil, boolean, non_neg_integer | nil) ::
-          {:ok, node} | {:error, term}
-  def move(name, cell, target, timeout, only_if_idle?, release_ms) do
-    config = Config.fetch!(name)
-    timeout = timeout || config.call_timeout_ms
-
-    with :ok <- Placement.validate_id(config, cell),
-         true <- target in Membership.fresh_nodes(config) or {:error, :unknown_node},
-         false <- owner(name, cell) == {:ok, target},
-         :ok <- call(name, cell, hibernation(only_if_idle?, release_ms), timeout) do
-      # Hops 0: the target wakes the cell itself instead of forwarding again.
-      case :erpc.call(
-             target,
-             __MODULE__,
-             :remote,
-             [name, cell, :touch, timeout, 0],
-             timeout + config.routing.slack_ms
-           ) do
-        {^target, :ok} ->
-          Membership.put_hint(config, cell, target)
-          {:ok, target}
-
-        {_, {:error, _} = error} ->
-          error
-      end
-    else
-      true -> {:ok, target}
-      {:error, _} = error -> error
-    end
-  catch
-    :error, {:erpc, reason} -> {:error, {:forward_failed, reason}}
-  end
-
-  defp hibernation(true, release_ms), do: {:hibernate_if_idle, release_ms}
-  defp hibernation(false, release_ms), do: {:hibernate, release_ms}
+  @spec move(atom, String.t(), node, keyword) :: {:ok, node} | {:error, term}
+  def move(name, cell, target, opts \\ []), do: Move.run(name, cell, target, opts)
 
   @doc false
   # An instance that stopped while the VM is up refuses like a draining node:
