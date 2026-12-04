@@ -216,16 +216,20 @@ defmodule Alambique.Replication.Restore do
   end
 
   defp begin_chain(env, {:snapshot, snap}) do
-    state = empty_state()
-
-    with {:ok, state, file, meta} <- load(env, state, snap.key),
-         :ok <- check_format(meta, :snapshot, snap.key),
-         {:ok, state, file, {1, max, ts, _, _, _}, _} when max == snap.txid <-
-           inspect_file(env, state, file, :snapshot, snap.key),
+    with {:ok, state, file, meta, ts} <- load_snapshot(env, snap),
          true <- ts_ok?(env, ts) or {:error, {:snapshot_after_target, snap.key}},
          {:ok, state, header, post} <-
            named(apply_file(env, state, file, snap.key, 0, 0), :snapshot, snap.key) do
       {:ok, advance(state, header, post, meta)}
+    end
+  end
+
+  defp load_snapshot(env, snap) do
+    with {:ok, state, file, meta} <- load(env, empty_state(), snap.key),
+         :ok <- check_format(meta, :snapshot, snap.key),
+         {:ok, state, file, {1, max, ts, _, _, _}, _} when max == snap.txid <-
+           inspect_file(env, state, file, :snapshot, snap.key) do
+      {:ok, state, file, meta, ts}
     else
       {:ok, _state, _file, _header, _post} -> {:error, {:bad_snapshot, snap.key}}
       {:error, _} = error -> error
