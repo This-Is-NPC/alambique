@@ -636,7 +636,7 @@ until the test releases, fails or loses it. `Cluster` runs peer nodes.
 
 - Elixir 1.17 or later. The project pins Erlang/OTP 28.5 and Elixir
   1.20.4 in `mise.toml`.
-- Rust 1.97.1 or later and a C compiler, to build the NIF.
+- Rust 1.95 or later and a C compiler, to build the NIF.
 - An S3-compatible store with conditional writes (`If-None-Match: *`,
   `If-Match`), `LIST` with a start key, ranged `GET`, `HEAD` and `DELETE`.
   See [storage-compatibility.md](storage-compatibility.md).

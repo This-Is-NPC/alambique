@@ -1363,19 +1363,18 @@ defmodule Alambique do
   A location that has not been used yet is closed with no failures. A store
   that fails only for feed objects opens `feed` and leaves the rest closed;
   one that fails for everything opens both. The breaker cannot be disabled.
-  The reason of the last failure is not kept. An unknown instance raises
-  `ArgumentError`.
+  While failures are recorded or the breaker is open, optional `:first_failure`
+  and `:opened_by` maps describe the counted failure reason, class, and
+  operation. An unknown instance raises `ArgumentError`.
   """
   @spec breaker_status(instance) :: %{
           String.t() => %{
-            state: :closed | :open | :half_open,
-            since_ms: integer,
-            failures: non_neg_integer,
-            feed: %{
-              state: :closed | :open | :half_open,
-              since_ms: integer,
-              failures: non_neg_integer
-            }
+            required(:state) => :closed | :open | :half_open,
+            required(:since_ms) => integer,
+            required(:failures) => non_neg_integer,
+            required(:feed) => Breaker.status(),
+            optional(:first_failure) => Breaker.failure_info(),
+            optional(:opened_by) => Breaker.failure_info()
           }
         }
   def breaker_status(instance), do: Breaker.statuses(Config.fetch!(instance))
@@ -1428,6 +1427,15 @@ defmodule Alambique do
       and `:timeout` less `:release_reserve_ms` still bound it, so a move with
       a long `:timeout` can give the compaction more than the default 3 000.
       See `hibernate/3` and design §9.
+    * `:pre_compact` - when `true` (default), triggers best-effort preparatory
+      tail compaction on the current owner while it keeps serving before
+      hibernating. Set `false` to skip pre-compaction.
+    * `:pre_warm` - when `true` (default), populates `node`'s local cache from
+      the store while the current owner keeps serving, catches up deltas before
+      and during cutover, and aborts cleanly without disturbing the owner if
+      pre-warming fails or times out. Set `false` for direct hibernate-then-wake.
+    * `:pre_warm_timeout_ms` - time budget in milliseconds for pre-warming
+      (bounded by `:timeout`).
   """
   @spec move(instance, cell, node, keyword) :: {:ok, node} | {:error, term}
   def move(instance, cell, node, opts \\ []) when is_atom(node),

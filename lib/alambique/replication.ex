@@ -48,6 +48,7 @@ defmodule Alambique.Replication do
   @type ctx :: %{
           optional(:budget_cut) => boolean,
           optional(:missing_final) => boolean,
+          optional(:encryption) => Alambique.Config.Crypto.t() | nil,
           store: {module, term},
           prefix: String.t(),
           node: String.t(),

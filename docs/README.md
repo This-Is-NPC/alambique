@@ -23,6 +23,7 @@ may also use the first.
 | [how-to-recover-from-disaster.md](how-to-recover-from-disaster.md) | How do I bring the cells back on a new node when only the bucket is left? |
 | [how-to-configure-the-s3-store.md](how-to-configure-the-s3-store.md) | How do I point the S3 store at AWS or a compatible server, with static or renewing credentials? |
 | [how-to-rewind-a-cell.md](how-to-rewind-a-cell.md) | How do I undo what a cell did after a point in time? |
+| [how-to-clone-a-cell.md](how-to-clone-a-cell.md) | How do I clone a cell into a new independent cell? |
 | [how-to-query-across-cells.md](how-to-query-across-cells.md) | How do I run read-only SQL over many cells without waking them? |
 | [how-to-read-replicas.md](how-to-read-replicas.md) | How do I serve the reads of a hot cell from other nodes with a bounded lag? |
 | [how-to-consume-the-change-feed.md](how-to-consume-the-change-feed.md) | How do I read the row changes of all cells and resume where I stopped? |
