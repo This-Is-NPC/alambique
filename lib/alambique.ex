@@ -748,12 +748,9 @@ defmodule Alambique do
   must be loaded on every node of the cluster, as in a release.
   """
 
-  alias Alambique.Cell.Facts
-  alias Alambique.Cell.Local
-  alias Alambique.{Config, Drain, Lease, Membership, Placement, Replica, Router, Schema, Tx}
+  alias Alambique.Cell.Facade
+  alias Alambique.{Config, Drain, Membership, Router, Tx}
   alias Alambique.Relocate.Cleanup
-  alias Alambique.Replica.Read
-  alias Alambique.Replication.Retry
   alias Alambique.Schema.Sweeper
   alias Alambique.Store.Breaker
 
@@ -830,50 +827,8 @@ defmodule Alambique do
   """
   @spec query(instance, cell, String.t(), list, keyword) :: {:ok, result} | {:error, term}
   def query(instance, cell, sql, params \\ [], opts \\ [])
-      when is_binary(sql) and is_list(params) do
-    case {consistency(opts), statement_timeout(opts)} do
-      {_, :error} ->
-        {:error, :bad_option}
-
-      {:strong, limit} ->
-        request =
-          if opts[:verify_lease] == true,
-            do: {:checked_query, sql, params, limit},
-            else: {:query, sql, params, limit}
-
-        Router.call(instance, cell, request, opts[:timeout])
-
-      {{:bounded, ms}, _} ->
-        Read.query(
-          Config.fetch!(instance),
-          cell,
-          sql,
-          params,
-          ms,
-          opts[:timeout]
-        )
-
-      {:error, _} ->
-        {:error, :bad_option}
-    end
-  end
-
-  # The per-call `:statement_timeout_ms`: `nil` when absent.
-  defp statement_timeout(opts) do
-    case Keyword.fetch(opts, :statement_timeout_ms) do
-      :error -> nil
-      {:ok, ms} when is_integer(ms) and ms > 0 -> ms
-      {:ok, _} -> :error
-    end
-  end
-
-  defp consistency(opts) do
-    case {Keyword.get(opts, :consistency, :strong), opts[:verify_lease]} do
-      {:strong, _} -> :strong
-      {{:bounded, ms}, verify} when is_integer(ms) and ms > 0 and verify != true -> {:bounded, ms}
-      _ -> :error
-    end
-  end
+      when is_binary(sql) and is_list(params),
+      do: Facade.query(instance, cell, sql, params, opts)
 
   @doc """
   Runs one statement as a write and returns after it is durable. Rows come
@@ -896,7 +851,7 @@ defmodule Alambique do
   @spec execute(instance, cell, String.t(), list, keyword) :: {:ok, result} | {:error, term}
   def execute(instance, cell, sql, params \\ [], opts \\ [])
       when is_binary(sql) and is_list(params),
-      do: write(instance, cell, &{:execute, sql, params, &1}, opts)
+      do: Facade.execute(instance, cell, sql, params, opts)
 
   @doc """
   Runs `fun` inside one SQLite transaction on the cell and returns
@@ -929,20 +884,7 @@ defmodule Alambique do
   """
   @spec transaction(instance, cell, (Tx.t() -> term), keyword) :: {:ok, term} | {:error, term}
   def transaction(instance, cell, fun, opts \\ []) when is_function(fun, 1),
-    do: write(instance, cell, &{:transaction, fun, &1}, opts)
-
-  # Writes always go to the owner: `consistency:` belongs to `query/5`.
-  defp write(instance, cell, request, opts) do
-    limit = statement_timeout(opts)
-
-    if Keyword.has_key?(opts, :consistency) or limit == :error do
-      {:error, :bad_option}
-    else
-      request = request.(limit)
-      request = if opts[:isolated] == true, do: {:isolated, request}, else: request
-      Router.call(instance, cell, request, opts[:timeout], opts[:idempotent] == true)
-    end
-  end
+    do: Facade.transaction(instance, cell, fun, opts)
 
   @doc """
   Where the cell's replicated chain ends: `{:ok, %{txid: txid, epoch: epoch,
@@ -1055,16 +997,8 @@ defmodule Alambique do
   @spec check_deploy(instance | keyword, keyword) ::
           {:ok, Alambique.Schema.report()} | {:error, term}
   def check_deploy(instance_or_options, opts \\ [])
-
-  def check_deploy(instance, opts) when is_atom(instance),
-    do: Alambique.Schema.check(Config.fetch!(instance), opts)
-
-  def check_deploy(options, opts) when is_list(options) do
-    options
-    |> Keyword.put_new(:data_dir, System.tmp_dir!())
-    |> Config.build()
-    |> Alambique.Schema.check(opts)
-  end
+      when is_atom(instance_or_options) or is_list(instance_or_options),
+      do: Facade.check_deploy(instance_or_options, opts)
 
   @doc """
   Runs one pass of the sweeper (design §17) now: wakes and hibernates the
@@ -1115,22 +1049,7 @@ defmodule Alambique do
   node to take the cell knows it must wait for the expiry.
   """
   @spec hibernate(instance, cell, keyword) :: :ok | {:error, term}
-  def hibernate(instance, cell, opts \\ []),
-    do: Router.call(instance, cell, {:hibernate, release_deadline!(opts)}, opts[:timeout])
-
-  defp release_deadline!(opts) do
-    case opts[:release_deadline_ms] do
-      nil ->
-        nil
-
-      ms when is_integer(ms) and ms >= 0 ->
-        ms
-
-      other ->
-        raise ArgumentError,
-              ":release_deadline_ms must be a non-negative integer, got: #{inspect(other)}"
-    end
-  end
+  def hibernate(instance, cell, opts \\ []), do: Facade.hibernate(instance, cell, opts)
 
   @doc """
   Reads the options of an awake cell again, by calling `:cell_options` now
@@ -1188,73 +1107,8 @@ defmodule Alambique do
           | {:ok, :asleep}
           | {:ok, map}
           | {:error, term}
-  def refresh_options(instance, cell, opts \\ [])
-
-  def refresh_options(instance, :all, opts) do
-    [concurrency: concurrency, timeout: timeout] =
-      opts |> Keyword.validate!(concurrency: 8, timeout: nil) |> Enum.sort()
-
-    unless is_integer(concurrency) and concurrency > 0,
-      do:
-        raise(
-          ArgumentError,
-          ":concurrency must be a positive integer, got: #{inspect(concurrency)}"
-        )
-
-    config = Config.fetch!(instance)
-    timeout = refresh_timeout(config, timeout)
-    ids = Registry.select(config.registry, [{{:"$1", :_, :_}, [], [:"$1"]}])
-
-    results =
-      Task.async_stream(ids, &{&1, Router.refresh_local(config, &1, timeout)},
-        max_concurrency: concurrency,
-        ordered: false,
-        timeout: timeout + config.routing.slack_ms,
-        on_timeout: :kill_task,
-        zip_input_on_exit: true
-      )
-
-    {:ok, Enum.reduce(results, refreshed_summary(), &count_refresh/2)}
-  end
-
-  def refresh_options(instance, cell, opts) do
-    [timeout: timeout] = opts |> Keyword.validate!(timeout: nil) |> Enum.sort()
-    config = Config.fetch!(instance)
-    Router.call(instance, cell, :refresh_options, refresh_timeout(config, timeout))
-  end
-
-  # A refresh may wait for the one before it, so it can take two callbacks.
-  defp refresh_timeout(config, timeout) do
-    timeout ||
-      max(config.call_timeout_ms, 2 * config.cell_options_timeout_ms + config.routing.slack_ms)
-  end
-
-  defp refreshed_summary,
-    do: %{cells: 0, refreshed: 0, changed: 0, asleep: 0, failed: 0, failures: []}
-
-  defp count_refresh({:ok, {_cell, {:ok, :asleep}}}, acc),
-    do: %{acc | cells: acc.cells + 1, asleep: acc.asleep + 1}
-
-  defp count_refresh({:ok, {_cell, {:ok, _source, changed: changed}}}, acc) do
-    %{
-      acc
-      | cells: acc.cells + 1,
-        refreshed: acc.refreshed + 1,
-        changed: acc.changed + if(changed == [], do: 0, else: 1)
-    }
-  end
-
-  defp count_refresh({:ok, {cell, {:error, reason}}}, acc), do: failed_refresh(acc, cell, reason)
-  defp count_refresh({:exit, {cell, reason}}, acc), do: failed_refresh(acc, cell, reason)
-
-  defp failed_refresh(acc, cell, reason) do
-    %{
-      acc
-      | cells: acc.cells + 1,
-        failed: acc.failed + 1,
-        failures: [%{cell: cell, reason: reason} | acc.failures]
-    }
-  end
+  def refresh_options(instance, cell, opts \\ []),
+    do: Facade.refresh_options(instance, cell, opts)
 
   @doc """
   Moves the WAL of an awake cell into its database file now, without
@@ -1273,20 +1127,7 @@ defmodule Alambique do
   `:routing` `:slack_ms` when that is longer).
   """
   @spec checkpoint(instance, cell, keyword) :: :ok | :asleep | {:error, term}
-  def checkpoint(instance, cell, opts \\ []) do
-    [deadline_ms: deadline, timeout: timeout] =
-      opts |> Keyword.validate!(deadline_ms: nil, timeout: nil) |> Enum.sort()
-
-    config = Config.fetch!(instance)
-    deadline = deadline || config.wal.checkpoint_deadline_ms
-
-    unless is_integer(deadline) and deadline > 0,
-      do:
-        raise(ArgumentError, ":deadline_ms must be a positive integer, got: #{inspect(deadline)}")
-
-    timeout = timeout || max(config.call_timeout_ms, deadline + config.routing.slack_ms)
-    Router.call(instance, cell, {:checkpoint, deadline}, timeout)
-  end
+  def checkpoint(instance, cell, opts \\ []), do: Facade.checkpoint(instance, cell, opts)
 
   @doc """
   Migrates an awake cell now, instead of at its next wake. It runs the same
@@ -1315,15 +1156,7 @@ defmodule Alambique do
   `:call_timeout_ms`).
   """
   @spec migrate(instance, cell, keyword) :: {:ok, non_neg_integer | :asleep} | {:error, term}
-  def migrate(instance, cell, opts \\ []) do
-    [timeout: timeout, wake: wake] =
-      opts |> Keyword.validate!(timeout: nil, wake: false) |> Enum.sort()
-
-    unless is_boolean(wake),
-      do: raise(ArgumentError, ":wake must be a boolean, got: #{inspect(wake)}")
-
-    Router.call(instance, cell, {:migrate, wake}, timeout)
-  end
+  def migrate(instance, cell, opts \\ []), do: Facade.migrate(instance, cell, opts)
 
   @doc """
   Takes the cell over on this node now, without waiting for its lease to
@@ -1523,16 +1356,8 @@ defmodule Alambique do
       See `hibernate/3` and design §9.
   """
   @spec move(instance, cell, node, keyword) :: {:ok, node} | {:error, term}
-  def move(instance, cell, node, opts \\ []) when is_atom(node) do
-    Router.move(
-      instance,
-      cell,
-      node,
-      opts[:timeout],
-      opts[:only_if_idle] == true,
-      release_deadline!(opts)
-    )
-  end
+  def move(instance, cell, node, opts \\ []) when is_atom(node),
+    do: Facade.move(instance, cell, node, opts)
 
   @doc """
   Moves the cell to another location of the placement (design §18). `to` is a
@@ -1601,17 +1426,7 @@ defmodule Alambique do
   `{:error, {:hibernate, reason}}`.
   """
   @spec freeze(instance, cell, keyword) :: :ok | {:error, term}
-  def freeze(instance, cell, opts \\ []) do
-    config = Config.fetch!(instance)
-
-    with {:ok, ctx} <- repl_ctx(config, cell),
-         :ok <- Alambique.Freeze.freeze(ctx, cell) do
-      case hibernate(instance, cell, opts) do
-        :ok -> :ok
-        {:error, reason} -> {:error, {:hibernate, reason}}
-      end
-    end
-  end
+  def freeze(instance, cell, opts \\ []), do: Facade.freeze(instance, cell, opts)
 
   @doc """
   Lets a frozen cell wake again and forgets its recorded crashes, so a cell
@@ -1619,19 +1434,11 @@ defmodule Alambique do
   not frozen.
   """
   @spec unfreeze(instance, cell) :: :ok | {:error, term}
-  def unfreeze(instance, cell) do
-    config = Config.fetch!(instance)
-
-    with {:ok, ctx} <- repl_ctx(config, cell), do: Alambique.Freeze.unfreeze(ctx, cell)
-  end
+  def unfreeze(instance, cell), do: Facade.unfreeze(instance, cell)
 
   @doc "Whether the cell is frozen."
   @spec frozen?(instance, cell) :: {:ok, boolean} | {:error, term}
-  def frozen?(instance, cell) do
-    config = Config.fetch!(instance)
-
-    with {:ok, ctx} <- repl_ctx(config, cell), do: Alambique.Freeze.frozen?(ctx, cell)
-  end
+  def frozen?(instance, cell), do: Facade.frozen?(instance, cell)
 
   @doc """
   The crashes of the VM recorded for the cell (design §10): `{:ok, nil}` when
@@ -1642,11 +1449,7 @@ defmodule Alambique do
   threshold.
   """
   @spec crashes(instance, cell) :: {:ok, Alambique.Quarantine.counter() | nil} | {:error, term}
-  def crashes(instance, cell) do
-    config = Config.fetch!(instance)
-
-    with {:ok, ctx} <- repl_ctx(config, cell), do: Alambique.Quarantine.read(ctx, cell)
-  end
+  def crashes(instance, cell), do: Facade.crashes(instance, cell)
 
   @doc """
   Turns read replicas on or off for `cell` (design §21). The switch is an
@@ -1658,34 +1461,12 @@ defmodule Alambique do
   not this instance has the `:replicas` option, and does not wake the cell.
   """
   @spec replicas(instance, cell, boolean) :: :ok | {:error, term}
-  def replicas(instance, cell, enabled) when is_boolean(enabled) do
-    config = Config.fetch!(instance)
-
-    with {:ok, location} <- Alambique.Placement.locate(config, cell, fresh: true),
-         ctx = Config.repl_ctx(config, location),
-         :ok <-
-           if(enabled,
-             do: Replica.Marker.enable(ctx, cell),
-             else: Replica.Marker.disable(ctx, cell)
-           ) do
-      if config.replicas, do: Replica.Marker.remember(config, location, cell, enabled)
-      :ok
-    end
-  end
+  def replicas(instance, cell, enabled) when is_boolean(enabled),
+    do: Facade.replicas(instance, cell, enabled)
 
   @doc "Whether read replicas are on for `cell` (one `HEAD`; the cell is not woken)."
   @spec replicas(instance, cell) :: {:ok, boolean} | {:error, term}
-  def replicas(instance, cell) do
-    config = Config.fetch!(instance)
-
-    with {:ok, ctx} <- repl_ctx(config, cell),
-         do: Replica.Marker.enabled?(ctx, cell, Retry.deadline_in(ctx.timeout_ms))
-  end
-
-  defp repl_ctx(config, cell) do
-    with {:ok, location} <- Alambique.Placement.locate(config, cell, fresh: true),
-         do: {:ok, Config.repl_ctx(config, location)}
-  end
+  def replicas(instance, cell), do: Facade.replicas(instance, cell)
 
   @doc """
   The node that owns the cell now, `:none` when it is asleep. An owner that
@@ -1714,16 +1495,7 @@ defmodule Alambique do
   does not have these gaps. `peers: true` wins over `hint: true`.
   """
   @spec owner(instance, cell, keyword) :: {:ok, node} | :none | {:error, term}
-  def owner(instance, cell, opts \\ []),
-    do: Router.owner(instance, cell, owner_source(opts))
-
-  defp owner_source(opts) do
-    cond do
-      opts[:peers] == true -> :peers
-      opts[:hint] == true -> :hint
-      true -> :lease
-    end
-  end
+  def owner(instance, cell, opts \\ []), do: Facade.owner(instance, cell, opts)
 
   @typedoc """
   The public view of a lease (`lease/3`).
@@ -1789,63 +1561,7 @@ defmodule Alambique do
   (`mise run bench:lease`, design §8). A caller may run it on every refusal.
   """
   @spec lease(instance, cell, keyword) :: {:ok, lease} | {:error, term}
-  def lease(instance, cell, opts \\ []) do
-    opts = Keyword.validate!(opts, timeout: nil)
-    config = Config.fetch!(instance)
-    timeout = opts[:timeout] || config.call_timeout_ms
-
-    unless is_integer(timeout) and timeout > 0,
-      do: raise(ArgumentError, ":timeout must be a positive integer or nil")
-
-    task = Task.async(fn -> read_lease(config, cell) end)
-
-    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
-      {:ok, result} -> result
-      {:exit, reason} -> {:error, {:lease_crashed, reason}}
-      nil -> {:error, :timeout}
-    end
-  end
-
-  defp read_lease(config, cell) do
-    with :ok <- Placement.validate_id(config, cell),
-         {:ok, location} <- Placement.locate(config, cell) do
-      case Lease.read(Config.lease_ctx(config, location), cell) do
-        :none -> {:ok, empty_lease()}
-        {:ok, lease} -> {:ok, lease_view(config, lease)}
-        {:error, _} = error -> error
-      end
-    end
-  end
-
-  defp empty_lease do
-    %{
-      owner: nil,
-      owner_id: nil,
-      epoch: 0,
-      expires_at_ms: nil,
-      released: true,
-      moved_to: nil,
-      moved_from: nil
-    }
-  end
-
-  defp lease_view(config, lease) do
-    owner =
-      case Membership.node_of(config, lease.owner, lease.incarnation) do
-        {:ok, node} -> node
-        :error -> nil
-      end
-
-    %{
-      owner: owner,
-      owner_id: lease.owner,
-      epoch: lease.epoch,
-      expires_at_ms: lease.expires_at_ms,
-      released: lease.released,
-      moved_to: lease.moved_to,
-      moved_from: lease.moved_from
-    }
-  end
+  def lease(instance, cell, opts \\ []), do: Facade.lease(instance, cell, opts)
 
   @doc """
   Wakes the cell where a call would and returns the node that serves it: the
@@ -1883,12 +1599,7 @@ defmodule Alambique do
   """
   @spec load(instance, cell) ::
           {:ok, %{pending: non_neg_integer, waking: boolean}} | :none
-  def load(instance, cell) do
-    case Alambique.Cell.load(Config.fetch!(instance), cell) do
-      {:ok, pending, waking} -> {:ok, %{pending: pending, waking: waking}}
-      :none -> :none
-    end
-  end
+  def load(instance, cell), do: Facade.load(instance, cell)
 
   @doc """
   The cells that have a process on this node (awake, waking or hibernating),
@@ -2001,21 +1712,7 @@ defmodule Alambique do
           next: cell | nil,
           count: non_neg_integer
         }
-  def cells(instance, opts \\ []) do
-    [after: after_id, details: details?, limit: limit] =
-      opts |> Keyword.validate!(after: nil, details: false, limit: 100) |> Enum.sort()
-
-    unless is_nil(after_id) or is_binary(after_id),
-      do: raise(ArgumentError, ":after must be a cell id or nil, got: #{inspect(after_id)}")
-
-    unless is_integer(limit) and limit > 0,
-      do: raise(ArgumentError, ":limit must be a positive integer, got: #{inspect(limit)}")
-
-    unless is_boolean(details?),
-      do: raise(ArgumentError, ":details must be a boolean, got: #{inspect(details?)}")
-
-    Alambique.Live.page(Config.fetch!(instance), after_id, limit, details?)
-  end
+  def cells(instance, opts \\ []), do: Facade.cells(instance, opts)
 
   @doc """
   The facts of one cell, read without calling it or waking it, and without
@@ -2042,30 +1739,7 @@ defmodule Alambique do
       failures in a row and `reason` the last. It costs one ETS lookup.
   """
   @spec facts(instance, cell) :: {:ok, map} | {:error, term}
-  def facts(instance, cell) do
-    config = Config.fetch!(instance)
-
-    with :ok <- Placement.validate_id(config, cell) do
-      local =
-        case Alambique.Cell.find(config, cell) do
-          {pid, load} -> Map.put(Facts.read(load, pid), :local_process, true)
-          nil -> %{local_process: false}
-        end
-
-      file =
-        case File.stat(Local.db_path(config, cell)) do
-          {:ok, %{size: size}} -> size
-          {:error, _} -> nil
-        end
-
-      {:ok,
-       Map.merge(local, %{
-         id: cell,
-         local_file_bytes: file,
-         wake_backoff: Alambique.Admission.backoff(config, cell)
-       })}
-    end
-  end
+  def facts(instance, cell), do: Facade.facts(instance, cell)
 
   @doc """
   The cells of a location that are stored, awake or asleep, whose id starts
@@ -2100,51 +1774,5 @@ defmodule Alambique do
   """
   @spec list_cells(instance, keyword) ::
           {:ok, %{cells: [cell], next: cell | nil}} | {:error, term}
-  def list_cells(instance, opts \\ []) do
-    config = Config.fetch!(instance)
-    settings = config.list_cells
-
-    opts =
-      Keyword.validate!(opts,
-        location: nil,
-        prefix: "",
-        after: nil,
-        limit: settings.page_size,
-        timeout_ms: settings.timeout_ms
-      )
-
-    prefix = opts[:prefix]
-    after_id = opts[:after]
-    limit = opts[:limit]
-    timeout = opts[:timeout_ms]
-
-    unless is_binary(prefix),
-      do: raise(ArgumentError, ":prefix must be a string, got: #{inspect(prefix)}")
-
-    unless is_nil(after_id) or is_binary(after_id),
-      do: raise(ArgumentError, ":after must be a cell id or nil, got: #{inspect(after_id)}")
-
-    unless is_integer(limit) and limit in 1..settings.max_limit//1,
-      do:
-        raise(
-          ArgumentError,
-          ":limit must be an integer from 1 to #{settings.max_limit}, got: #{inspect(limit)}"
-        )
-
-    unless is_integer(timeout) and timeout > 0,
-      do: raise(ArgumentError, ":timeout_ms must be a positive integer, got: #{inspect(timeout)}")
-
-    with {:ok, location} <- Placement.listed_location(config, opts[:location]),
-         {:ok, cells, next} <-
-           Schema.cells(
-             config,
-             location,
-             prefix,
-             after_id,
-             limit,
-             Retry.deadline_in(timeout)
-           ) do
-      {:ok, %{cells: cells, next: next}}
-    end
-  end
+  def list_cells(instance, opts \\ []), do: Facade.list_cells(instance, opts)
 end
