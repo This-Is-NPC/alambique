@@ -41,6 +41,8 @@
 #   ALAMBIQUE_BENCH_CONCURRENCY   restore `fetch_concurrency`            (default "16")
 #   ALAMBIQUE_BENCH_BUDGET        restore `max_inflight_bytes`           (default "2516582")
 #   ALAMBIQUE_BENCH_POOL_SIZE     `pool_size` of the S3 store            (default: its own)
+#   ALAMBIQUE_BENCH_SWAP_PREWARM  "1": pre-warm the restoring node's local cache before
+#                                 timing the wakes (default "0")
 
 Code.require_file("seaweedfs_store.exs", __DIR__)
 
@@ -344,6 +346,21 @@ defmodule Swap do
     Process.sleep(500)
     # What the chain of each cell holds before the wake reads it, for the audit below.
     expected = Map.new(ids, &{&1, chain_files(name, &1)})
+
+    if System.get_env("ALAMBIQUE_BENCH_SWAP_PREWARM") == "1" do
+      {prewarm_us, _} =
+        :timer.tc(fn ->
+          ids
+          |> Enum.map(
+            &Task.async(fn ->
+              {:ok, _} = Alambique.Cell.Move.prewarm_local(name, &1, 120_000)
+            end)
+          )
+          |> Task.await_many(:infinity)
+        end)
+
+      IO.puts("prewarm: #{div(prewarm_us, 1000)} ms for #{length(ids)} cells")
+    end
 
     ids
     |> Enum.map(&Task.async(fn -> {:ok, _} = Alambique.touch(name, &1, timeout: 120_000) end))

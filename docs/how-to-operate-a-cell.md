@@ -215,8 +215,9 @@ mix alambique.move org-1 b@127.0.0.1 --instance demo --cookie demo
 Moved org-1 to b@127.0.0.1
 ```
 
-The current owner hibernates the cell, and `b@127.0.0.1` wakes it. The lease
-then shows the new owner and a higher epoch:
+The move prepares the handoff while the current owner keeps serving traffic,
+then hibernates the cell on the current owner and wakes it on `b@127.0.0.1`.
+The lease then shows the new owner and a higher epoch:
 
 ```text
 Lease:      epoch 5, owner b@127.0.0.1, held, expires in 8.6 s
@@ -230,10 +231,24 @@ the `@`) and sets the cookie. The cookie comes from `--cookie`, then
 there. The target must run the instance. Use `--timeout MS` for slow cells
 (default 15000).
 
-From code, `Alambique.move(:demo, "org-1", node, only_if_idle: true)` moves
-the cell only when no other call waits on it. A busy cell answers
-`{:error, :busy}` and stays where it is, so a rebalance does not make callers
-wait. Try again later.
+From code, `Alambique.move/4` accepts options to control the handoff:
+
+- `:pre_compact` (default `true`): while the current owner keeps serving,
+  compacts a long level-0 tail in the store (at or above `:release_min_tail`,
+  bounded by `:release_deadline_ms` and `:timeout`) so the release pause has
+  little or no compaction left. Failures are ignored and never stop the owner.
+- `:pre_warm` (default `true`): while the current owner keeps serving,
+  populates the target node's local cache from the store without taking a lease
+  or starting a cell process. After the owner hibernates, the target replays
+  only the delta segments committed during the move and wakes from the local
+  file. If the target is unreachable, draining, or cannot pre-warm within
+  `:pre_warm_timeout_ms` (bounded by `:timeout`), the move returns
+  `{:error, reason}` and the current owner keeps serving uninterrupted.
+- `pre_warm: false, pre_compact: false`: skips both preparatory phases and
+  performs a direct hibernate-then-wake handoff.
+- `only_if_idle: true`: moves the cell only when no other call waits on it. A
+  busy cell answers `{:error, :busy}` and stays where it is, so a rebalance
+  does not make callers wait. Try again later.
 
 ## 5.1 Take over a cell whose owner is down
 

@@ -83,13 +83,13 @@ defmodule Alambique.Cell.Facade do
 
   @spec move(instance, cell, node, keyword) :: {:ok, node} | {:error, term}
   def move(instance, cell, node, opts) do
-    Router.move(
-      instance,
-      cell,
-      node,
-      opts[:timeout],
-      opts[:only_if_idle] == true,
-      release_deadline!(opts)
+    Router.move(instance, cell, node,
+      timeout: opts[:timeout],
+      only_if_idle: opts[:only_if_idle] == true,
+      release_deadline_ms: release_deadline!(opts),
+      pre_warm: boolean_opt!(opts, :pre_warm, true),
+      pre_compact: boolean_opt!(opts, :pre_compact, true),
+      pre_warm_timeout_ms: pos_int_opt!(opts, :pre_warm_timeout_ms)
     )
   end
 
@@ -361,6 +361,30 @@ defmodule Alambique.Cell.Facade do
       other ->
         raise ArgumentError,
               ":release_deadline_ms must be a non-negative integer, got: #{inspect(other)}"
+    end
+  end
+
+  defp boolean_opt!(opts, key, default) do
+    case Keyword.get(opts, key, default) do
+      value when is_boolean(value) ->
+        value
+
+      other ->
+        raise ArgumentError, "#{inspect(key)} must be a boolean, got: #{inspect(other)}"
+    end
+  end
+
+  defp pos_int_opt!(opts, key) do
+    case opts[key] do
+      nil ->
+        nil
+
+      ms when is_integer(ms) and ms > 0 ->
+        ms
+
+      other ->
+        raise ArgumentError,
+              "#{inspect(key)} must be a positive integer or nil, got: #{inspect(other)}"
     end
   end
 
