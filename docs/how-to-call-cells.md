@@ -40,6 +40,14 @@ children = [
 extra_args}`. The function is called with the cell id (and the extra arguments)
 at each wake, and returns the migrations of that cell.
 
+To start from an opinionated profile instead of tuning each group by hand, pass
+`:preset` (`:high_density`, `:low_latency` or `:low_memory`) and optionally
+`:memory_budget_bytes` and `:disk_budget_bytes`. Explicit options override
+budget-derived defaults, which override preset defaults; keyword sub-options
+such as `:awake` deep-merge so you can override one field without losing the
+rest. See [cost-of-a-cell.md](cost-of-a-cell.md), section 5, for the exact
+values and trade-offs.
+
 ## 2. Read and write
 
 Call any cell from any node. By default a cell id is a string of

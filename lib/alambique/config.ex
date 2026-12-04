@@ -4,10 +4,12 @@ defmodule Alambique.Config do
   # under the instance name, so every call reads it without a message.
 
   alias Alambique.Config.Awake
+  alias Alambique.Config.Budget
   alias Alambique.Config.Cluster
   alias Alambique.Config.Feed
   alias Alambique.Config.Housekeeping
   alias Alambique.Config.Migrations
+  alias Alambique.Config.Presets
   alias Alambique.Config.Replication, as: ReplicationConfig
   alias Alambique.Config.Validate
   alias Alambique.Feed.Capture
@@ -20,6 +22,9 @@ defmodule Alambique.Config do
   alias Alambique.Trash
 
   @defaults [
+    preset: nil,
+    memory_budget_bytes: nil,
+    disk_budget_bytes: nil,
     join: true,
     check_store: true,
     clock: {Alambique.Clock.System, nil},
@@ -110,6 +115,9 @@ defmodule Alambique.Config do
           name: atom,
           node_id: String.t(),
           incarnation: String.t(),
+          preset: Presets.name() | nil,
+          memory_budget_bytes: pos_integer | nil,
+          disk_budget_bytes: pos_integer | nil,
           join: boolean,
           check_store: boolean,
           placement: {module, term},
@@ -300,12 +308,28 @@ defmodule Alambique.Config do
       unknown -> Validate.bad!("unknown options #{inspect(unknown)}")
     end
 
-    opts = Keyword.merge(@defaults, opts)
+    preset_opts = Presets.options!(Keyword.get(opts, :preset))
+    budget_opts = Budget.derive!(opts)
+    opts = merge_layers([@defaults, preset_opts, budget_opts, opts])
 
     # Each section reads the options and what the sections before it built.
     Enum.reduce(sections(), %{}, fn section, config ->
       Map.merge(config, section.(opts, config))
     end)
+  end
+
+  defp merge_layers(layers), do: Enum.reduce(layers, [], &merge_layer/2)
+
+  defp merge_layer([], acc), do: acc
+  defp merge_layer(layer, []), do: layer
+  defp merge_layer(layer, acc), do: Keyword.merge(acc, layer, &merge_option/3)
+
+  defp merge_option(_key, base, override) do
+    if Keyword.keyword?(base) and Keyword.keyword?(override) do
+      Keyword.merge(base, override)
+    else
+      override
+    end
   end
 
   defp sections, do: basic_sections() ++ feature_sections()
@@ -333,6 +357,9 @@ defmodule Alambique.Config do
       name: fetch_atom!(opts, :name),
       node_id: node_id!(opts),
       incarnation: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false),
+      preset: opts[:preset],
+      memory_budget_bytes: opts[:memory_budget_bytes],
+      disk_budget_bytes: opts[:disk_budget_bytes],
       join: Validate.bool!(opts, :join),
       check_store: Validate.bool!(opts, :check_store)
     }

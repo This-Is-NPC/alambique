@@ -110,6 +110,27 @@ not one cell. To count one cell, list its prefix in the bucket.
 
 ## 5. What changes the cost
 
+**Presets and resource budgets (`:preset`, `:memory_budget_bytes`, `:disk_budget_bytes`).**
+All three default to `nil`, which keeps every base default unchanged. When set,
+options merge in order from lowest to highest precedence: base defaults,
+`:preset`, budgets, and explicit caller options. Keyword sub-options (such as
+`:awake`, `:wal`, `:local_cache` and `:lazy_restore`) deep-merge across layers,
+and all cross-option checks run on the merged result.
+
+| Preset | `idle_timeout_ms` | `awake` | `pipeline_depth` | `lazy_restore` |
+| --- | --- | --- | --- | --- |
+| `:high_density` | 60,000 | `cache_kib: 256`, `idle_cache_after_ms: 15_000`, `idle_cache_kib: 32`, `idle_close_after_ms: 45_000`, `idle_gc: true` | 8 (base) | `[mode: :ranged]` |
+| `:low_latency` | 600,000 | `cache_kib: 2_048`, `idle_cache_after_ms: nil`, `idle_close_after_ms: nil` | 12 | `false` |
+| `:low_memory` | 30,000 | `cache_kib: 128`, `idle_cache_after_ms: 5_000`, `idle_cache_kib: 16`, `idle_close_after_ms: 15_000`, `idle_gc: true`, `max_cells: 2_000`, `max_wakes: 32` | 8 (base) | `[mode: :ranged]` |
+
+`memory_budget_bytes` derives `awake.max_bytes` (70% of the budget, leaving 30%
+for the BEAM runtime, restore buffers and GC), `awake.max_cells`
+(`awake.max_bytes / 512 KiB`, clamped to `1..20_000`) and `awake.max_wakes`
+(`memory_budget_bytes / 16 MiB`, clamped to `1..min(256, max_cells)`).
+`disk_budget_bytes` derives `local_cache.max_bytes` (70% of the budget),
+`wal.max_bytes` (20%) and `wal.checkpoint_bytes` (`wal.max_bytes / 4`, capped
+at 64 MiB), leaving 10% for active database and temporary files.
+
 **`feed: [hand_over: ...]`.** Who reads the captured rows of an acknowledged
 batch. The default is `:cell`: the cell reads them in its own process. A
 batch of 4,500 rows costs the cell about 3.7 ms (values of 20 bytes) to 4.4 ms
