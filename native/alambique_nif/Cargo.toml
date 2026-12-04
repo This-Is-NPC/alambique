@@ -2,7 +2,12 @@
 name = "alambique_nif"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.97.1"
+# MSRV floor: `AtomicU64::try_update` (src/sqlite.rs) stabilized in Rust 1.95
+# (above `rustler` 0.38 at 1.91, `File::try_lock` at 1.89, `<[T]>::as_chunks`
+# and `libsqlite3-sys` 0.39 at 1.88, `is_multiple_of` at 1.87, `blake3` 1.8 at
+# 1.85, and `lz4_flex` 0.14 / `allow_attributes_without_reason` at 1.81).
+# Development and CI pin a newer toolchain separately in ../../mise.toml.
+rust-version = "1.95"
 publish = false
 license = "MIT"
 

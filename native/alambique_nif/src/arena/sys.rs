@@ -99,6 +99,11 @@ pub unsafe fn release(_ptr: *mut u8, _len: usize) -> bool {
     false
 }
 
+#[cfg(all(test, not(miri), not(target_os = "linux")))]
+pub fn resident(_ptr: *mut u8, _len: usize) -> usize {
+    0
+}
+
 /// Returns the range to the system (tests).
 ///
 /// # Safety
@@ -112,7 +117,7 @@ pub unsafe fn unreserve(ptr: *mut u8, len: usize) {
 
 /// # Safety
 /// As the real one.
-#[cfg(miri)]
+#[cfg(all(test, miri))]
 pub unsafe fn unreserve(ptr: *mut u8, len: usize) {
     // `reserve` allocated the block with this layout, so it is valid.
     if let Ok(layout) = std::alloc::Layout::from_size_align(len, 4096) {
