@@ -502,6 +502,13 @@ Each cell has one owner node at a time. Routing finds that node.
 - **Store identity.** Nodes that use another store location are foreign.
   They are never chosen, and a call forwarded to one answers
   `{:error, {:foreign_store, node}}`.
+- **Format capabilities.** Before joining `:members`, each node joins a `:pg`
+  group carrying `Alambique.Replication.Format.capabilities/0`. The cached
+  cluster view computes `Format.negotiate/1` over this node and all non-foreign
+  members (treating legacy members without a format group as the N-1 baseline).
+  `Membership.write_format/1` and `Membership.supports?/2` read that negotiated
+  format from `:persistent_term` without scanning `:pg` or blocking
+  ([segment-format.md](segment-format.md#versioning-and-rolling-compatibility)).
 - **A call for cell `c`.** A node with a local process serves it.
   Otherwise the call goes to the owner hint or the preferred node, with
   at most `routing: [hops: 2]` hops. A node without a process reads the

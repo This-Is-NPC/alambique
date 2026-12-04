@@ -85,10 +85,12 @@ segment it covers (compaction guarantees the first, see design §9;
 `Replicator.snapshot/3` does the second). Restore reads the epoch from the
 metadata of each object it fetches.
 
-The other metadata keys are `node` (the writer), `ts` (the stamp of the newest
-state in the file, as in the header) and, on snapshots, `created` (when the
-object was written, used by retention's grace period). A reader that finds no
-`ts` on a snapshot reads the header.
+The other metadata keys are `node` (the writer), `format` (the negotiated
+storage format version as a decimal integer; objects without it count as
+version `1`), `ts` (the stamp of the newest state in the file, as in the
+header) and, on snapshots, `created` (when the object was written, used by
+retention's grace period). A reader that finds no `ts` on a snapshot reads the
+header.
 
 ### Key layout
 
@@ -157,6 +159,51 @@ Deleting an object deletes its sidecar in the same manifest, and objects sort
 before their sidecars (`x.ltx` before `x.ltx.pages`). A sidecar whose file is
 not in the listing is an orphan: retention marks it with the deletion grace.
 The cleanup of a moved cell removes the sidecars with their files.
+
+## Versioning and rolling compatibility
+
+Alambique enforces an **N / N-1** storage format compatibility contract so
+mixed-version clusters can wake, write, compact, hibernate, and roll back cells
+without older nodes failing to read data written by newer nodes.
+
+`Alambique.Replication.Format` declares the version bounds and capabilities of
+the running release:
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `min_read_version/0` | `1` | Oldest storage format version readable (N-1 baseline; segments without `"format"` metadata). |
+| `current_version/0` | `2` | Current storage format version written by a homogeneous cluster on this release. |
+| `max_read_version/0` | `2` | Newest storage format version readable by this release. |
+| `ltx_version/0` | `3` | LTX wire format version (`LTX1` header magic). |
+| `sidecar_version/0` | `1` | Page-hash sidecar version (`ALPH` magic, version byte `1`). |
+| `features` | `[:page_sidecar, :pipeline]` | Optional capabilities negotiated across cluster members. |
+
+**Write negotiation.** `Format.negotiate/1` intersects the readable/writable
+ranges and feature flags of every cluster member (`Alambique.Membership.write_format/1`,
+design §8):
+
+- When all members run version N, writers emit format `2` and enable optional
+  features (`:page_sidecar`, `:pipeline`).
+- When an N-1 peer or a legacy peer without `:format` advertisement joins
+  `:members`, the negotiated write format drops to `1` and drops features not
+  supported by every peer (such as `:page_sidecar`), keeping LTX v3 segments
+  readable by N-1 nodes. When all N-1 peers leave, the cluster converges back
+  to `2`.
+- When members span a gap wider than one release (no overlapping readable and
+  writable version) or disagree on `ltx_version`, negotiation returns
+  `{:error, {:incompatible_format, ...}}` and `Replicator` refuses writes under
+  that result.
+
+**Read validation.** Before decoding a segment or snapshot, `Restore` validates
+both the `"format"` object metadata (`Format.validate_meta/1`, treating absent
+`"format"` as `1`) and the LTX header magic (`Format.validate_ltx_header/1`).
+Unsupported future versions (such as N+2 metadata or non-`LTX1` magic) fail
+immediately with `{:error, {kind, key, {:unsupported_format, ...}}}` without
+falling back to an older chain. Before staging a page-hash sidecar, `Restore`
+checks the header and version byte (`Sidecar.validate/1`); an unsupported
+sidecar version is rejected with `{:unsupported_sidecar_version, ...}` on
+`[:alambique, :replication, :sidecar]` and the restore falls back to verifying
+the LTX object whole.
 
 ### Deviations from upstream
 

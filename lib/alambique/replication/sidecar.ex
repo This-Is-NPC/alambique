@@ -7,7 +7,7 @@ defmodule Alambique.Replication.Sidecar do
   # between leaves an object without a sidecar, which a restore reads whole.
 
   alias Alambique.Fault
-  alias Alambique.Replication.{Keys, Native, Objects}
+  alias Alambique.Replication.{Format, Keys, Native, Objects}
   alias Alambique.Telemetry
 
   # The file checksum is the last 8 bytes of an LTX file.
@@ -41,10 +41,32 @@ defmodule Alambique.Replication.Sidecar do
     end
   end
 
-  @doc "Whether an object of `size` bytes gets a sidecar under `ctx`."
+  @doc """
+  Whether an object of `size` bytes gets a sidecar under `ctx`. Respects any
+  negotiated `:format` attached to `ctx`: when the cluster write format does
+  not support `:page_sidecar`, sidecars are skipped.
+  """
   @spec wanted?(map, non_neg_integer) :: boolean
-  def wanted?(%{page_sidecar: min}, size) when is_integer(min), do: size > min
+  def wanted?(%{page_sidecar: min} = ctx, size) when is_integer(min),
+    do: size > min and format_allows_sidecar?(ctx)
+
   def wanted?(_ctx, _size), do: false
+
+  @doc """
+  Validates the header and version byte of a page-hash sidecar before decoding.
+  """
+  @spec validate(binary) :: :ok | {:error, Format.sidecar_error()}
+  def validate(body) when is_binary(body), do: Format.validate_sidecar(body)
+
+  defp format_allows_sidecar?(ctx) do
+    case Format.resolve_write(Map.get(ctx, :format)) do
+      {:ok, %{sidecar_version: version} = format} when is_integer(version) ->
+        Format.supports?(format, :page_sidecar)
+
+      _ ->
+        false
+    end
+  end
 
   defp put(ctx, key, level, object, info, deadline) do
     Fault.point(:repl_before_sidecar, %{key: key})
