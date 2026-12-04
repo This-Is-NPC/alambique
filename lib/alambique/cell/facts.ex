@@ -105,8 +105,10 @@ defmodule Alambique.Cell.Facts do
   @doc """
   Writes every slot taken from the state of a serving cell, in a fixed order:
   the newest TXID first, then the acknowledged one, the queue, the feed, the
-  lease, the cache, the hydration and, with `measure?`, the memory. Reads go
-  the other way (`read/2`), which keeps `acked_txid <= txid` for a reader.
+  lease, the memory (with `measure?`), the hydration and finally the cache
+  state. Reads go the other way (`read/2`), which keeps `acked_txid <= txid`
+  and ensures a reader that sees a new `:cache` state (`:shrunk`, `:closed`,
+  `:full`) already sees the matching memory slots written before it.
   """
   @spec publish(State.t(), boolean) :: :ok
   def publish(%State{load: load} = state, measure? \\ false) do
@@ -114,9 +116,9 @@ defmodule Alambique.Cell.Facts do
     publish_feed(load, state)
     put(load, :lease_epoch, state.lease.epoch)
     put(load, :lease_expires_at, state.lease.expires_at_ms)
-    put(load, :cache, cache(state))
-    put(load, :hydrating, state.hydrator != nil)
     if measure? and track_bytes?(state), do: measure(state)
+    put(load, :hydrating, state.hydrator != nil)
+    put(load, :cache, cache(state))
     :ok
   end
 
