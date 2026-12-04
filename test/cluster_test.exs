@@ -152,8 +152,11 @@ defmodule Alambique.ClusterTest do
   end
 
   test "move takes the release deadline of its own call", %{cluster: c, inst: inst} do
-    # 40 level-0 files: a release with the default deadline compacts them.
-    for {cell, opts} <- [{cell(), [release_deadline_ms: 0]}, {cell(), []}] do
+    # 40 level-0 files: a release with the default deadline compacts them when pre-compaction is off.
+    for {cell, opts, expected} <- [
+          {cell(), [pre_compact: false, release_deadline_ms: 0], :none},
+          {cell(), [pre_compact: false], :done}
+        ] do
       for n <- 1..40 do
         assert {:ok, _} = on(c, :n1, :execute, [inst, cell, "INSERT INTO log (n) VALUES (#{n})"])
       end
@@ -168,7 +171,7 @@ defmodule Alambique.ClusterTest do
       eventually(fn ->
         Enum.any?(Cluster.events(c), fn
           %{event: [:alambique, :cell, :hibernate], meta: %{cell: ^cell} = meta} ->
-            meta.compaction == if(opts == [], do: :done, else: :none)
+            meta.compaction == expected
 
           _ ->
             false
