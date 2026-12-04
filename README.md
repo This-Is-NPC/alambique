@@ -1,12 +1,12 @@
 # Alambique
 
-Alambique is an Elixir library that runs SQLite databases on demand and
-replicates each one to S3-compatible storage. It brings the idea of
-Cloudflare Durable Objects to the BEAM: a cell is one SQLite database, for
-example one user, organization or mailbox. It is awake on one node while it
-is used and sleeps when it is idle, and any node that runs the instance can
-serve any cell. A service scales with compute and object storage, with no
-database server per region.
+Alambique is the core cell engine behind Atanor and an embeddable Elixir
+library that runs SQLite databases on demand and replicates each one to
+S3-compatible storage. It brings the idea of Cloudflare Durable Objects to
+the BEAM: a cell is one SQLite database, for example one user, organization
+or mailbox. It is awake on one node while it is used and sleeps when it is
+idle, and any node that runs the instance can serve any cell. A service
+scales with compute and object storage, with no database server per region.
 
 The current version is 0.19.0. <!-- x-release-please-version -->
 
@@ -42,6 +42,8 @@ Install Erlang/OTP, Elixir and Rust with your usual tools; `rustup` installs Rus
 
 **[Call cells](docs/how-to-call-cells.md)** — start an instance and call its cells from your application.
 
+**[Ecto integration](docs/how-to-use-ecto.md)** — use Ecto schemas, changesets and queries against cells without `ecto_sql` or pools.
+
 **[Operate a cell](docs/how-to-operate-a-cell.md)** — inspect, restore, freeze or move a cell.
 
 **[Swap a node](docs/how-to-swap-a-node.md)** — replace a node and see what callers get meanwhile.
@@ -56,11 +58,15 @@ Install Erlang/OTP, Elixir and Rust with your usual tools; `rustup` installs Rus
 
 **[Rewind](docs/how-to-rewind-a-cell.md)** — undo what a cell did after a point in time.
 
+**[Clone](docs/how-to-clone-a-cell.md)** — copy a cell at its latest state or a point in time into a new independent cell.
+
+**[Encryption](docs/how-to-encrypt-cells.md)** — encrypt cell segments and snapshots client-side with per-cell keys, key rotation and crypto-shredding.
+
 **[S3 store](docs/how-to-configure-the-s3-store.md)** — point the store at AWS or a compatible server, with static or renewing credentials.
 
 **[Monitoring](docs/how-to-monitor-a-node.md)** — the events, calls and host metrics that show a node is healthy.
 
-**[Cost of a cell](docs/cost-of-a-cell.md)** — what one cell costs in CPU, memory and storage.
+**[Cost of a cell](docs/cost-of-a-cell.md)** — what one cell costs in CPU, memory and storage, and how `:preset`, `:memory_budget_bytes` and `:disk_budget_bytes` size a node.
 
 **[Known limitations](docs/known-limitations.md)** — what to know before you run a release in production.
 
@@ -73,13 +79,15 @@ Install Erlang/OTP, Elixir and Rust with your usual tools; `rustup` installs Rus
 The public API is the `Alambique` module. Functions on a cell take the
 instance name first and the cell id second:
 
-- `{Alambique, opts}` starts an instance; `Alambique.child_spec/1` builds its child spec.
-- `Alambique.query/4` runs a read statement and returns its columns and rows.
-- `Alambique.execute/4` runs a write and returns after it is durable.
+- `{Alambique, opts}` starts an instance (with optional `:preset`, resource budgets and `:encryption`); `Alambique.child_spec/1` builds its child spec.
+- `Alambique.query/5` runs a read statement and returns its columns and rows (`params` and `opts` are optional).
+- `Alambique.execute/5` runs a write and returns after it is durable (`params` and `opts` are optional).
 - `Alambique.transaction/4` runs a function in one SQLite transaction on the cell.
 - `Alambique.move/4` moves a cell to another node of the instance.
+- `Alambique.clone/4` clones a cell into a new independent cell without disturbing the source.
 - `Alambique.rewind/4` undoes what a cell did after a point in time.
 - `Alambique.drain/2` writes what is pending and releases the leases of a node.
+- Optional `Alambique.Ecto` provides `Ecto.Schema`, `Ecto.Changeset` and `Ecto.Query` operations over cells when `:ecto` is in your dependencies ([docs/how-to-use-ecto.md](docs/how-to-use-ecto.md)).
 
 The documentation map, with one question per page, is in
 [docs/README.md](docs/README.md).
