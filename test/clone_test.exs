@@ -385,7 +385,7 @@ defmodule Alambique.CloneTest do
   end
 
   describe "destination location (:to)" do
-    test "clones across locations using location id or Location struct", ctx do
+    test "clones across locations using location id or Location struct", %{ctx: ctx} do
       pid_a = start_supervised!(Supervisor.child_spec({MemoryStore, []}, id: :clone_a))
       pid_b = start_supervised!(Supervisor.child_spec({MemoryStore, []}, id: :clone_b))
       pid_t = start_supervised!(Supervisor.child_spec({MemoryStore, []}, id: :clone_t))
