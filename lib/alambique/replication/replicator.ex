@@ -31,7 +31,7 @@ defmodule Alambique.Replication.Replicator do
   """
 
   alias Alambique.Fault
-  alias Alambique.Replication.{Format, Keys, Lazy, Native, Objects, Retry, Sidecar}
+  alias Alambique.Replication.{Codec, Format, Keys, Lazy, Native, Objects, Retry, Sidecar}
   alias Alambique.Telemetry
 
   @flag Bitwise.bsl(1, 63)
@@ -169,7 +169,7 @@ defmodule Alambique.Replication.Replicator do
   that the caller is not kept waiting for it, and `:format`, a negotiated write
   format from `Alambique.Membership.write_format/1` or `Alambique.Replication.Format.negotiate/1`.
   """
-  @spec sync(t, Alambique.Replication.ctx(), keyword) :: {:ok, t} | {:error, term}
+  @spec sync(t, Codec.ctx(), keyword) :: {:ok, t} | {:error, term}
   def sync(%__MODULE__{} = s, ctx, opts \\ []) do
     case encode(s, ctx, :batch, opts) do
       :none ->
@@ -203,9 +203,9 @@ defmodule Alambique.Replication.Replicator do
   records (`Alambique.Sqlite.capture_incremental/5`), so that a commit SQLite rolled back
   after its frame reached the file is not taken for a transaction.
   """
-  @spec encode(t, Alambique.Replication.ctx(), :batch, keyword) ::
+  @spec encode(t, Codec.ctx(), :batch, keyword) ::
           {:ok, t, upload} | :none | {:error, term}
-  @spec encode(t, Alambique.Replication.ctx(), :fence, keyword) ::
+  @spec encode(t, Codec.ctx(), :fence, keyword) ::
           {:ok, t, upload} | {:error, term}
   def encode(%__MODULE__{} = s, ctx, kind, opts) do
     with {:ok, format} <- Format.resolve_write(opts[:format]) do
@@ -276,7 +276,7 @@ defmodule Alambique.Replication.Replicator do
   Options: `:deadline` (default: now plus the context's `:timeout_ms`);
   `:landed`, a function called with the upload once it landed.
   """
-  @spec upload(upload, Alambique.Replication.ctx(), keyword) :: :ok | :taken | {:error, term}
+  @spec upload(upload, Codec.ctx(), keyword) :: :ok | :taken | {:error, term}
   def upload(up, ctx, opts) do
     with {:ok, format} <- Format.resolve_write(Keyword.get(opts, :format, up.format)) do
       do_upload(up, ctx, opts, format)
@@ -285,8 +285,12 @@ defmodule Alambique.Replication.Replicator do
 
   defp do_upload(up, ctx, opts, format) do
     deadline = Keyword.get_lazy(opts, :deadline, fn -> Retry.deadline_in(ctx.timeout_ms) end)
-    meta = segment_meta(ctx, up.info, format)
-    result = put(ctx, up.key, up.segment, meta, deadline, {:floor, up.floor_epoch})
+
+    result =
+      with {:ok, body, enc_meta} <- Codec.encode(ctx, up.cell, up.key, up.segment) do
+        meta = ctx |> segment_meta(up.info, format) |> Map.merge(enc_meta)
+        put(ctx, {up.cell, up.key}, {body, up.segment}, meta, deadline, {:floor, up.floor_epoch})
+      end
 
     telemetry_meta = %{cell: up.cell, txid: up.txid, epoch: up.info.epoch, kind: up.kind}
     bytes = %{bytes: byte_size(up.segment)}
@@ -335,13 +339,17 @@ defmodule Alambique.Replication.Replicator do
   called or failed or the process died, only makes a restore read the object
   whole. A failure is reported by telemetry, never raised. Option `:deadline`.
   """
-  @spec write_sidecar(upload, Alambique.Replication.ctx(), keyword) ::
+  @spec write_sidecar(upload, Codec.ctx(), keyword) ::
           :ok | :skipped | {:error, term}
   def write_sidecar(up, ctx, opts \\ []) do
-    deadline = Keyword.get_lazy(opts, :deadline, fn -> Retry.deadline_in(ctx.timeout_ms) end)
-    format = Keyword.get(opts, :format, up.format)
-    sidecar_ctx = Map.put(ctx, :format, format)
-    Sidecar.write(sidecar_ctx, {up.key, 0}, up.segment, up.info, deadline, :ours)
+    if Codec.enabled?(ctx) do
+      :skipped
+    else
+      deadline = Keyword.get_lazy(opts, :deadline, fn -> Retry.deadline_in(ctx.timeout_ms) end)
+      format = Keyword.get(opts, :format, up.format)
+      sidecar_ctx = Map.put(ctx, :format, format)
+      Sidecar.write(sidecar_ctx, {up.key, 0}, up.segment, up.info, deadline, :ours)
+    end
   end
 
   # The sidecar of an uploaded segment, as the caller of `sync/3` or `fence/3`
@@ -415,7 +423,7 @@ defmodule Alambique.Replication.Replicator do
   Call it after restoring, before serving. `{:error, :txid_taken}` means a
   stale owner wrote that TXID first: restore again and retry.
   """
-  @spec fence(t, Alambique.Replication.ctx(), keyword) :: {:ok, t} | {:error, term}
+  @spec fence(t, Codec.ctx(), keyword) :: {:ok, t} | {:error, term}
   def fence(%__MODULE__{} = s, ctx, opts \\ []) do
     with {:ok, next, up} <- encode(s, ctx, :fence, opts) do
       case upload(up, ctx, opts) do
@@ -467,7 +475,7 @@ defmodule Alambique.Replication.Replicator do
   decides when to call this (design §9). An existing snapshot for the TXID is
   kept.
   """
-  @spec snapshot(t, Alambique.Replication.ctx(), keyword) :: {:ok, String.t()} | {:error, term}
+  @spec snapshot(t, Codec.ctx(), keyword) :: {:ok, String.t()} | {:error, term}
   def snapshot(s, ctx, opts \\ [])
   def snapshot(%__MODULE__{txid: 0}, _ctx, _opts), do: {:error, :nothing_replicated}
   def snapshot(%__MODULE__{lazy: lazy}, _ctx, _opts) when lazy != nil, do: {:error, :hydrating}
@@ -486,7 +494,7 @@ defmodule Alambique.Replication.Replicator do
     case Native.capture_full(s.db_path, wal_path(s), s.page_size, s.txid, ts, s.wal_pos) do
       {:ok, segment, _pos, _sums, checksum, _commit} when checksum == s.checksum ->
         info = %{epoch: s.last_epoch, data: s.data, ts: ts, created: ts}
-        put_snapshot(ctx, key, segment, info, {deadline, format})
+        put_snapshot(ctx, {s.cell, key}, segment, info, {deadline, format})
 
       {:ok, _, _, _, _, _} ->
         {:error, :snapshot_checksum_mismatch}
@@ -496,23 +504,30 @@ defmodule Alambique.Replication.Replicator do
     end
   end
 
-  defp put_snapshot(ctx, key, segment, info, {deadline, format}) do
-    meta = segment_meta(ctx, info, format)
+  defp put_snapshot(ctx, {cell, key}, segment, info, {deadline, format}) do
+    with {:ok, body, enc_meta} <- Codec.encode(ctx, cell, key, segment) do
+      meta = ctx |> segment_meta(info, format) |> Map.merge(enc_meta)
 
-    case put(ctx, key, segment, meta, deadline, :exists_ok) do
-      {:error, _} = error ->
-        error
+      case put(ctx, {cell, key}, {body, segment}, meta, deadline, :exists_ok) do
+        {:error, _} = error ->
+          error
 
-      written ->
-        # An existing snapshot may be another writer's.
-        owner = if written == :ok, do: :ours, else: :verify
-        sidecar_ctx = Map.put(ctx, :format, format)
-
-        _ =
-          Sidecar.write(sidecar_ctx, {key, Keys.snapshot_level()}, segment, info, deadline, owner)
-
-        {:ok, key}
+        written ->
+          maybe_write_snapshot_sidecar(ctx, key, segment, info, {written, deadline, format})
+          {:ok, key}
+      end
     end
+  end
+
+  defp maybe_write_snapshot_sidecar(ctx, key, segment, info, {written, deadline, format}) do
+    unless Codec.enabled?(ctx) do
+      # An existing snapshot may be another writer's.
+      owner = if written == :ok, do: :ours, else: :verify
+      sidecar_ctx = Map.put(ctx, :format, format)
+      _ = Sidecar.write(sidecar_ctx, {key, Keys.snapshot_level()}, segment, info, deadline, owner)
+    end
+
+    :ok
   end
 
   @doc """
@@ -531,7 +546,7 @@ defmodule Alambique.Replication.Replicator do
   sent; `:page_size` and `:epoch` (required), those of the file and of the
   owner; `:deadline`.
   """
-  @spec replace(Alambique.Replication.ctx(), String.t(), Path.t(), map, keyword) ::
+  @spec replace(Codec.ctx(), String.t(), Path.t(), map, keyword) ::
           {:ok, pos_integer} | {:error, term}
   def replace(ctx, cell, db_path, head, opts) do
     with {:ok, format} <- Format.resolve_write(opts[:format]) do
@@ -563,20 +578,18 @@ defmodule Alambique.Replication.Replicator do
   defp put_replacement(ctx, cell, head, segment, info, {started, deadline, format}) do
     txid = head.txid + 1
     key = Keys.segment(ctx.prefix, cell, 0, txid, txid)
-    meta = segment_meta(ctx, info, format)
 
     result =
-      case put(ctx, key, segment, meta, deadline, {:floor, head.epoch}) do
-        :ok ->
-          sidecar_ctx = Map.put(ctx, :format, format)
-          _ = Sidecar.write(sidecar_ctx, {key, 0}, segment, info, deadline, :ours)
-          {:ok, txid}
+      with {:ok, body, enc_meta} <- Codec.encode(ctx, cell, key, segment) do
+        meta = ctx |> segment_meta(info, format) |> Map.merge(enc_meta)
 
-        :taken ->
-          {:error, :txid_taken}
-
-        {:error, _} = error ->
-          error
+        put_replacement_body(
+          ctx,
+          {cell, key},
+          {body, segment},
+          meta,
+          {info, head.epoch, txid, deadline, format}
+        )
       end
 
     meta = %{cell: cell, txid: txid, epoch: info.epoch, kind: :replace}
@@ -589,6 +602,26 @@ defmodule Alambique.Replication.Replicator do
     )
 
     result
+  end
+
+  defp put_replacement_body(ctx, {cell, key}, {body, segment}, meta, opts) do
+    {info, floor_epoch, txid, deadline, format} = opts
+
+    case put(ctx, {cell, key}, {body, segment}, meta, deadline, {:floor, floor_epoch}) do
+      :ok ->
+        unless Codec.enabled?(ctx) do
+          sidecar_ctx = Map.put(ctx, :format, format)
+          _ = Sidecar.write(sidecar_ctx, {key, 0}, segment, info, deadline, :ours)
+        end
+
+        {:ok, txid}
+
+      :taken ->
+        {:error, :txid_taken}
+
+      {:error, _} = error ->
+        error
+    end
   end
 
   defp replaced(meta, {:ok, _}), do: Map.put(meta, :result, :ok)
@@ -657,13 +690,13 @@ defmodule Alambique.Replication.Replicator do
   defp segment_meta(ctx, info, format),
     do: ctx |> Objects.meta(info) |> Format.put_meta(format)
 
-  defp put(ctx, key, body, _meta, _deadline, _mode)
+  defp put(ctx, {_cell, key}, {body, _plaintext}, _meta, _deadline, _mode)
        when byte_size(body) > ctx.max_object_bytes do
     Alambique.Store.too_large(key, byte_size(body), ctx.max_object_bytes)
     {:error, {:too_large, byte_size(body), ctx.max_object_bytes}}
   end
 
-  defp put(ctx, key, body, meta, deadline, mode) do
+  defp put(ctx, {_cell, key} = target, {body, _plaintext} = payload, meta, deadline, mode) do
     {store, config} = ctx.store
 
     Retry.run(ctx, deadline, fn ->
@@ -675,7 +708,7 @@ defmodule Alambique.Replication.Replicator do
           :taken
 
         {:error, :precondition_failed} ->
-          collide(ctx, key, body, meta, mode)
+          collide(ctx, target, payload, meta, mode)
 
         {:error, reason} ->
           {:retry, reason}
@@ -683,17 +716,15 @@ defmodule Alambique.Replication.Replicator do
     end)
   end
 
-  defp collide(ctx, key, body, meta, {:floor, floor}) do
+  defp collide(ctx, {cell, key}, {body, plaintext}, meta, {:floor, floor}) do
     epoch = meta["epoch"]
 
     case Alambique.Store.get_capped(ctx.store, key, ctx.max_object_bytes) do
       {:ok, ^body, _etag, %{"epoch" => ^epoch}} ->
         :ok
 
-      {:ok, _body, etag, found} ->
-        if Objects.epoch_of(found) < floor,
-          do: overwrite(ctx, key, body, meta, etag),
-          else: :taken
+      {:ok, stored, etag, found} ->
+        resolve_collision(ctx, {cell, key}, {body, plaintext}, meta, {stored, etag, found, floor})
 
       {:error, {:too_large, _, _}} = error ->
         error
@@ -701,6 +732,24 @@ defmodule Alambique.Replication.Replicator do
       {:error, reason} ->
         {:retry, reason}
     end
+  end
+
+  defp resolve_collision(ctx, {cell, key}, {body, plaintext}, meta, {stored, etag, found, floor}) do
+    cond do
+      found["epoch"] == meta["epoch"] and
+          same_plaintext?(ctx, cell, key, stored, found, plaintext) ->
+        :ok
+
+      Objects.epoch_of(found) < floor ->
+        overwrite(ctx, key, body, meta, etag)
+
+      true ->
+        :taken
+    end
+  end
+
+  defp same_plaintext?(ctx, cell, key, stored, found, plaintext) do
+    Codec.enabled?(ctx) and Codec.decode(ctx, cell, key, stored, found) == {:ok, plaintext}
   end
 
   defp overwrite(%{store: {store, config}}, key, body, meta, etag) do

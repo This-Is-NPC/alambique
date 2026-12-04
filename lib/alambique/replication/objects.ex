@@ -3,7 +3,7 @@ defmodule Alambique.Replication.Objects do
   # Store access shared by restore, head, compaction and retention: paged
   # listing, and gets, heads, puts and deletes retried until a deadline.
 
-  alias Alambique.Replication.{Keys, Retry}
+  alias Alambique.Replication.{Codec, Keys, Retry}
   alias Alambique.Store
 
   @doc "Keys under `prefix`, after `start_after` when given."
@@ -67,12 +67,15 @@ defmodule Alambique.Replication.Objects do
   def fetch(ctx, key, deadline, kind \\ :object) do
     max = cap(ctx, kind)
 
-    Retry.run(ctx, deadline, fn ->
-      case Store.get_capped(ctx.store, key, max) do
-        {:ok, body, _etag, meta} -> {:ok, body, meta}
-        {:error, reason} -> retry_or_final(ctx, reason)
-      end
-    end)
+    result =
+      Retry.run(ctx, deadline, fn ->
+        case Store.get_capped(ctx.store, key, max) do
+          {:ok, body, _etag, meta} -> {:ok, body, meta}
+          {:error, reason} -> retry_or_final(ctx, reason)
+        end
+      end)
+
+    decode_fetched(result, ctx, key, kind)
   end
 
   defp cap(ctx, :object), do: ctx.max_object_bytes
@@ -88,40 +91,121 @@ defmodule Alambique.Replication.Objects do
   def fetch_optional(ctx, key, deadline, kind \\ :object) do
     max = cap(ctx, kind)
 
-    Retry.run(ctx, deadline, fn ->
-      case Store.get_capped(ctx.store, key, max) do
-        {:ok, body, _etag, meta} -> {:ok, body, meta}
-        {:error, :not_found} -> :none
-        {:error, reason} -> retry_or_final(%{}, reason)
-      end
-    end)
+    result =
+      Retry.run(ctx, deadline, fn ->
+        case Store.get_capped(ctx.store, key, max) do
+          {:ok, body, _etag, meta} -> {:ok, body, meta}
+          {:error, :not_found} -> :none
+          {:error, reason} -> retry_or_final(%{}, reason)
+        end
+      end)
+
+    decode_fetched(result, ctx, key, kind)
   end
+
+  defp decode_fetched({:ok, body, meta}, ctx, key, :object) do
+    case Codec.cell_from_key(ctx.prefix, key) do
+      {:ok, cell} ->
+        with {:ok, plaintext} <- Codec.decode(ctx, cell, key, body, meta),
+             do: {:ok, plaintext, meta}
+
+      :not_cell_object ->
+        {:ok, body, meta}
+    end
+  end
+
+  defp decode_fetched(other, _ctx, _key, _kind), do: other
 
   @doc """
   Part of an object, its size and its metadata, retried. With `etag` the read
   is of that version of the object only: another one, whether the store
   refuses the read or says so in the metadata, is `{:error, {:changed, key}}`
   at once.
+
+  When encryption is enabled on `ctx` for a cell segment or snapshot, the whole
+  object is fetched, authenticated, and decrypted before slicing so tampered
+  ciphertext is never returned.
   """
   @spec fetch_range(map, String.t(), non_neg_integer, pos_integer, integer, String.t() | nil) ::
           {:ok, binary, non_neg_integer, map} | {:error, term}
   def fetch_range(ctx, key, offset, length, deadline, etag \\ nil) do
+    if Codec.enabled?(ctx) do
+      fetch_range_maybe_encrypted(ctx, key, {offset, length}, deadline, etag)
+    else
+      do_fetch_range(ctx, key, {offset, length}, deadline, etag)
+    end
+  end
+
+  defp fetch_range_maybe_encrypted(ctx, key, range, deadline, etag) do
+    case Codec.cell_from_key(ctx.prefix, key) do
+      {:ok, cell} -> fetch_range_authenticated(ctx, {cell, key}, range, deadline, etag)
+      :not_cell_object -> do_fetch_range(ctx, key, range, deadline, etag)
+    end
+  end
+
+  defp fetch_range_authenticated(ctx, {cell, key}, {offset, length}, deadline, etag) do
+    with {:ok, body, fetched_etag, meta} <- fetch_raw(ctx, key, deadline, etag),
+         {:ok, plaintext} <- Codec.decode(ctx, cell, key, body, meta) do
+      total = byte_size(plaintext)
+      {:ok, slice_binary(plaintext, offset, length), total, attach_etag(meta, fetched_etag)}
+    end
+  end
+
+  defp fetch_raw(ctx, key, deadline, etag) do
+    max = ctx.max_object_bytes
+
     Retry.run(ctx, deadline, fn ->
-      case Store.call_get_range(ctx.store, key, offset, length, etag) do
-        {:ok, _body, _total, %{"etag" => found}} when etag != nil and found != etag ->
+      case Store.get_capped(ctx.store, key, max) do
+        {:ok, _body, found, _meta} when etag != nil and found != etag ->
           {:error, {:changed, key}}
 
-        {:ok, body, total, meta} ->
-          {:ok, body, total, meta}
-
-        {:error, :precondition_failed} when etag != nil ->
-          {:error, {:changed, key}}
+        {:ok, body, found, meta} ->
+          {:ok, body, found, meta}
 
         {:error, reason} ->
           retry_or_final(ctx, reason)
       end
     end)
   end
+
+  defp do_fetch_range(ctx, key, {offset, length}, deadline, etag) do
+    result =
+      Retry.run(ctx, deadline, fn ->
+        case Store.call_get_range(ctx.store, key, offset, length, etag) do
+          {:ok, _body, _total, %{"etag" => found}} when etag != nil and found != etag ->
+            {:error, {:changed, key}}
+
+          {:ok, body, total, meta} ->
+            {:ok, body, total, meta}
+
+          {:error, :precondition_failed} when etag != nil ->
+            {:error, {:changed, key}}
+
+          {:error, reason} ->
+            retry_or_final(ctx, reason)
+        end
+      end)
+
+    check_unencrypted_range(result)
+  end
+
+  defp check_unencrypted_range({:ok, body, _total, meta} = ok) do
+    if Codec.encrypted_object?(body, meta),
+      do: {:error, {:decryption_failed, :encryption_not_configured}},
+      else: ok
+  end
+
+  defp check_unencrypted_range(error), do: error
+
+  defp slice_binary(body, offset, _length) when offset >= byte_size(body), do: ""
+
+  defp slice_binary(body, offset, length),
+    do: binary_part(body, offset, min(length, byte_size(body) - offset))
+
+  defp attach_etag(meta, etag) when is_binary(etag) and etag != "",
+    do: Map.put_new(meta, "etag", etag)
+
+  defp attach_etag(meta, _etag), do: meta
 
   @doc "Epoch recorded in the object metadata; a missing or unreadable one counts as 0."
   @spec epoch_of(map) :: non_neg_integer
@@ -167,8 +251,28 @@ defmodule Alambique.Replication.Objects do
   compacted files.
   """
   @spec put_new(map, String.t(), iodata, map, integer) :: :ok | :exists | {:error, term}
-  def put_new(ctx, key, body, info, deadline),
-    do: put(ctx, key, body, :if_none_match, meta(ctx, info), deadline)
+  def put_new(ctx, key, body, info, deadline) do
+    meta = meta(ctx, info)
+
+    with {:ok, wire_body, enc_meta} <- encode_for_key(ctx, key, body) do
+      put(ctx, key, wire_body, :if_none_match, Map.merge(meta, enc_meta), deadline)
+    end
+  end
+
+  defp encode_for_key(ctx, key, body) do
+    if Codec.enabled?(ctx) do
+      encode_cell_key(ctx, key, body)
+    else
+      {:ok, body, %{}}
+    end
+  end
+
+  defp encode_cell_key(ctx, key, body) do
+    case Codec.cell_from_key(ctx.prefix, key) do
+      {:ok, cell} -> Codec.encode(ctx, cell, key, IO.iodata_to_binary(body))
+      :not_cell_object -> {:ok, body, %{}}
+    end
+  end
 
   @doc "Writes an object with the given condition and metadata, retried; `:exists` is a failed `:if_none_match`."
   @spec put(map, String.t(), iodata, Alambique.Store.condition(), map, integer) ::

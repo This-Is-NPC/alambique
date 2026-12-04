@@ -6,6 +6,7 @@ defmodule Alambique.Config do
   alias Alambique.Config.Awake
   alias Alambique.Config.Budget
   alias Alambique.Config.Cluster
+  alias Alambique.Config.Crypto
   alias Alambique.Config.Feed
   alias Alambique.Config.Housekeeping
   alias Alambique.Config.Migrations
@@ -17,6 +18,7 @@ defmodule Alambique.Config do
   alias Alambique.Location
   alias Alambique.Nodes
   alias Alambique.Replication
+  alias Alambique.Replication.Codec
   alias Alambique.Store
   alias Alambique.Store.Breaker
   alias Alambique.Trash
@@ -70,7 +72,8 @@ defmodule Alambique.Config do
     list_cells: [],
     quarantine: [],
     registry: false,
-    replicas: false
+    replicas: false,
+    encryption: false
   ]
 
   # `:deletion_grace_ms` defaults to `Trash.default_grace_ms/0`, read when the
@@ -269,6 +272,7 @@ defmodule Alambique.Config do
             max_inflight_bytes: pos_integer
           },
           read_limits: %{max_object_bytes: pos_integer, max_control_bytes: pos_integer},
+          encryption: Crypto.t() | nil,
           retry: %{max_attempts: pos_integer, check_timeout_ms: pos_integer},
           upload: %{retry_backoff_ms: pos_integer, retry_backoff_max_ms: pos_integer},
           breaker: %{
@@ -461,7 +465,8 @@ defmodule Alambique.Config do
       rewind: ReplicationConfig.rewind(opts[:rewind]),
       restore: ReplicationConfig.restore(opts[:restore]),
       read_limits: ReplicationConfig.read_limits(opts[:read_limits]),
-      routing: Cluster.routing(opts[:routing])
+      routing: Cluster.routing(opts[:routing]),
+      encryption: Crypto.encryption!(opts[:encryption])
     }
   end
 
@@ -581,24 +586,30 @@ defmodule Alambique.Config do
   def lazy_mode(_config, cell_mode), do: cell_mode
 
   @doc "Replication context for the cell data in `location`."
-  @spec repl_ctx(t, Location.t()) :: Replication.ctx()
+  @spec repl_ctx(t, Location.t()) :: Codec.ctx()
   def repl_ctx(config, %Location{} = location) do
-    Replication.ctx(
-      store: guarded(config, location),
-      prefix: location.prefix,
-      node: config.node_id,
-      clock: config.clock,
-      timeout_ms: config.op_timeout_ms,
-      max_attempts: config.retry.max_attempts,
-      check_timeout_ms: config.retry.check_timeout_ms,
-      edge_bytes: config.restore.edge_bytes,
-      fetch_concurrency: config.restore.fetch_concurrency,
-      max_inflight_bytes: config.restore.max_inflight_bytes,
-      max_object_bytes: config.read_limits.max_object_bytes,
-      max_control_bytes: config.read_limits.max_control_bytes,
-      page_sidecar: page_sidecar(config.lazy_restore)
-    )
+    ctx =
+      Replication.ctx(
+        store: guarded(config, location),
+        prefix: location.prefix,
+        node: config.node_id,
+        clock: config.clock,
+        timeout_ms: config.op_timeout_ms,
+        max_attempts: config.retry.max_attempts,
+        check_timeout_ms: config.retry.check_timeout_ms,
+        edge_bytes: config.restore.edge_bytes,
+        fetch_concurrency: config.restore.fetch_concurrency,
+        max_inflight_bytes: config.restore.max_inflight_bytes,
+        max_object_bytes: config.read_limits.max_object_bytes,
+        max_control_bytes: config.read_limits.max_control_bytes,
+        page_sidecar: page_sidecar(config.lazy_restore, config.encryption)
+      )
+
+    attach_encryption(ctx, config.encryption)
   end
+
+  defp attach_encryption(ctx, nil), do: ctx
+  defp attach_encryption(ctx, encryption), do: Map.put(ctx, :encryption, encryption)
 
   @doc false
   @spec default_statement_slots(pos_integer) :: pos_integer
@@ -640,9 +651,10 @@ defmodule Alambique.Config do
     do: Migrations.resolve(mfa, timeout, cell)
 
   # Objects larger than `:verify_bytes` get a page-hash sidecar; smaller ones
-  # are read whole and checked before they are served anyway.
-  defp page_sidecar(%{page_sidecar: true, verify_bytes: bytes}), do: bytes
-  defp page_sidecar(_lazy_restore), do: nil
+  # are read whole and checked before they are served anyway. Encrypted
+  # instances authenticate whole envelopes with AEAD and skip page sidecars.
+  defp page_sidecar(%{page_sidecar: true, verify_bytes: bytes}, nil), do: bytes
+  defp page_sidecar(_lazy_restore, _encryption), do: nil
 
   # `:placement` names the module; `:store` and `:prefix` are the shorthand for
   # `Alambique.Placement.Single`.

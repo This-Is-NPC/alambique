@@ -154,9 +154,30 @@ on with SQLite's default.
 
 ### 3.1 Trust model
 
-The library trusts the store. Its checks (CRC-64 of pages, checksums, epochs,
-key layout) detect corruption but do not authenticate. Lease tokens are random,
-not signed, so whoever can write a prefix can forge its objects.
+Without `:encryption`, the library trusts the store: its checks (CRC-64 of
+pages, checksums, epochs, key layout) detect corruption but do not authenticate,
+and lease tokens are random rather than signed, so whoever can write a prefix
+can forge its objects.
+
+With optional `:encryption` enabled (`encryption: [provider: {mod, cfg}]`,
+`Alambique.KeyProvider`), every cell segment and snapshot is sealed client-side
+before upload in an authenticated AES-256-GCM envelope (`Alambique.Crypto`,
+`ALMENC` v1, object metadata `"enc" => "aead-v1"`). Each object gets a fresh
+32-byte random DEK wrapped under the cell's active 32-byte KEK, with AAD binding
+both the wrapped DEK (`cell_id <> <<0>> <> object_key <> <<0>> <> "wrap"`) and
+the payload (`cell_id <> <<0>> <> object_key <> <<0>> <> key_id`) to the cell
+and object key. On read, `Alambique.Replication.Codec` authenticates the full
+envelope before serving bytes to SQLite (falling back from lazy ranged restores
+to whole-object authenticated reads and skipping page-hash sidecars), rejecting
+bit-flips, truncation, trailing bytes, cross-cell replay, and swapped keys.
+Recording `key_id` in each envelope supports per-cell key rotation (`fetch_key/2`
+for active writes, `fetch_key/3` for historical reads) and per-cell
+crypto-shredding when the provider revokes or deletes a cell's key. Plaintext
+objects remain readable during rollout when `allow_plaintext: true` (the
+default) and are refused when `allow_plaintext: false`. Control objects (leases,
+markers, schema index, manifests) remain unencrypted, so write access to a
+prefix can still disrupt availability or lease state even when cell data is
+encrypted.
 
 ## 4. Storage layout
 

@@ -3,9 +3,16 @@
 Known limitations of the library. Each entry says what happens, what to do
 about it, and where the evidence is.
 
-- Write access to the bucket prefix is full control of its cells: checksums
-  detect corruption, not forgery. Give each deployment its own prefix and
-  readers a read-only credential
+- Without `:encryption`, write access to the bucket prefix is full control of
+  its cells: checksums detect corruption, not forgery. Enabling optional
+  per-cell `:encryption` (`Alambique.KeyProvider`, AES-256-GCM AEAD envelopes)
+  protects cell segments and snapshots against unauthorized reads, tampering,
+  key swapping, and cross-cell replay, and supports key rotation and per-cell
+  crypto-shredding, while disabling lazy ranged restores and page-hash sidecars
+  so every object is authenticated whole before SQLite reads it. Control
+  objects (leases, markers, manifests, schema index) remain unencrypted, so
+  write access to the prefix can still disrupt availability. Give each
+  deployment its own prefix and readers a read-only credential
   ([design.md](design.md), section 3.1). No prefix may be a path prefix of
   another instance's in the same store (`app` and `app/cells` share keys).
 - A file system whose writes can stall stalls every write of every cell. See
