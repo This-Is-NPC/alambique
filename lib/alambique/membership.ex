@@ -22,6 +22,7 @@ defmodule Alambique.Membership do
   use GenServer
 
   alias Alambique.Config
+  alias Alambique.Replication.Format
 
   @members :members
 
@@ -37,9 +38,11 @@ defmodule Alambique.Membership do
     Alambique.Admission.init(config)
     {_ref, _groups} = :pg.monitor_scope(config.scope)
     :ok = :pg.join(config.scope, {:node_id, config.node_id, config.incarnation}, self())
-    # The identity first: a member over another store must be foreign when
-    # peers first see it. `sync/1` stores the view after both joins.
+    # The identity and format capabilities first: a member over another store
+    # must be foreign and a peer's format must be known when peers first see it
+    # in `:members`. `sync/1` stores the view after all joins.
     :ok = :pg.join(config.scope, {:alambique, :store, config.store_identity}, self())
+    :ok = :pg.join(config.scope, format_group(Format.capabilities()), self())
     sync(config)
     {:ok, config}
   end
@@ -133,14 +136,38 @@ defmodule Alambique.Membership do
 
   defp compute(config) do
     foreign = pg_foreign(config)
+    all_pids = :pg.get_members(config.scope, @members)
 
     members =
-      case config.scope |> :pg.get_members(@members) |> Enum.map(&node/1) do
+      case Enum.map(all_pids, &node/1) do
         [] -> [node()]
         nodes -> nodes |> Enum.uniq() |> Kernel.--(foreign) |> Enum.sort()
       end
 
-    %{members: members, foreign: foreign}
+    member_pids = Enum.reject(all_pids, &(node(&1) in foreign))
+    format = negotiate_format(config.scope, member_pids)
+
+    %{members: members, foreign: foreign, format: format}
+  end
+
+  defp negotiate_format(scope, member_pids) do
+    formats = pg_formats(scope)
+
+    caps =
+      member_pids
+      |> Enum.flat_map(&Map.get(formats, &1, [Format.legacy_capabilities()]))
+      |> then(&[Format.capabilities() | &1])
+      |> Enum.uniq()
+
+    Format.negotiate(caps)
+  end
+
+  defp pg_formats(scope) do
+    for {:alambique, :format, cap} = group <- :pg.which_groups(scope),
+        pid <- :pg.get_members(scope, group),
+        reduce: %{} do
+      acc -> Map.update(acc, pid, [cap], &[cap | &1])
+    end
   end
 
   defp pg_foreign(%{scope: scope, store_identity: identity}) do
@@ -157,6 +184,31 @@ defmodule Alambique.Membership do
   """
   @spec foreign_nodes(Config.t()) :: [node]
   def foreign_nodes(config), do: view(config).foreign
+
+  @doc false
+  @spec format_group(map) :: {:alambique, :format, map}
+  def format_group(capabilities), do: {:alambique, :format, capabilities}
+
+  @doc """
+  Negotiated write format for this cluster (design §8): the highest format
+  version and feature set supported by all non-foreign members and this node.
+  Reads the cached view without scanning `:pg` or blocking.
+  """
+  @spec write_format(Config.t()) ::
+          {:ok, Format.negotiated()} | {:error, Format.incompatible_reason()}
+  def write_format(config), do: view(config).format
+
+  @doc """
+  Whether the negotiated cluster write format supports `feature`. Returns
+  `false` when the cluster format is incompatible.
+  """
+  @spec supports?(Config.t(), Format.feature()) :: boolean
+  def supports?(config, feature) do
+    case write_format(config) do
+      {:ok, format} -> Format.supports?(format, feature)
+      {:error, _} -> false
+    end
+  end
 
   @doc false
   # The view computed from the groups now, not stored.

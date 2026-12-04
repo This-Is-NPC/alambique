@@ -3,7 +3,7 @@ defmodule Alambique.Replication.Restore do
   # Rebuilds a database file from snapshots and segments (design §6).
 
   alias Alambique.Fault
-  alias Alambique.Replication.{Budget, Chain, Keys, Native, Objects, Retry}
+  alias Alambique.Replication.{Budget, Chain, Format, Keys, Native, Objects, Retry}
   alias Alambique.Telemetry
 
   @flag Bitwise.bsl(1, 63)
@@ -141,15 +141,25 @@ defmodule Alambique.Replication.Restore do
 
   defp attempt_all(env, [start | rest], first_error) do
     case attempt(env, start) do
-      :small -> :small
-      {:ok, state} -> finish(env, state)
-      # Never fall back to another chain around an epoch regression.
-      {:error, {:epoch_regression, _, _, _}} = error -> error
-      {:error, _} = error -> attempt_all(env, rest, first_error || error)
+      :small ->
+        :small
+
+      {:ok, state} ->
+        finish(env, state)
+
+      {:error, reason} = error ->
+        if fatal_error?(reason), do: error, else: attempt_all(env, rest, first_error || error)
     end
   after
     _ = File.rm(env.tmp)
   end
+
+  # Never fall back to another chain around an epoch regression or an
+  # unsupported storage format version.
+  defp fatal_error?({:epoch_regression, _, _, _}), do: true
+  defp fatal_error?({_, _, {:unsupported_format, _}}), do: true
+  defp fatal_error?({_, _, {:invalid_format, _}}), do: true
+  defp fatal_error?(_reason), do: false
 
   defp attempt(env, start) do
     _ = File.rm(env.tmp)
@@ -209,6 +219,7 @@ defmodule Alambique.Replication.Restore do
     state = empty_state()
 
     with {:ok, state, file, meta} <- load(env, state, snap.key),
+         :ok <- check_format(meta, :snapshot, snap.key),
          {:ok, state, file, {1, max, ts, _, _, _}, _} when max == snap.txid <-
            inspect_file(env, state, file, :snapshot, snap.key),
          true <- ts_ok?(env, ts) or {:error, {:snapshot_after_target, snap.key}},
@@ -321,6 +332,7 @@ defmodule Alambique.Replication.Restore do
 
   defp check_candidate(env, state, seg, skipped) do
     with {:ok, state1, file, meta} <- load(env, state, seg.key),
+         :ok <- check_format(meta, :segment, seg.key),
          epoch = Objects.epoch_of(meta),
          {:epoch, true} <- {:epoch, epoch >= state.epoch} |> or_skip(skipped, seg, epoch),
          {:ok, state1, file, {min, max, ts, _, _, _}, _} <-
@@ -428,17 +440,35 @@ defmodule Alambique.Replication.Restore do
     end
   end
 
+  defp check_format(meta, kind, key) do
+    case Format.validate_meta(meta) do
+      :ok -> :ok
+      {:error, reason} -> {:error, {kind, key, reason}}
+    end
+  end
+
   defp inspect_file(_env, state, {:body, body} = file, kind, key) do
-    with {:ok, header, post} <- wrap(Native.ltx_info(body, false), kind, key),
+    with :ok <- wrap_ok(Format.validate_ltx_header(body), kind, key),
+         {:ok, header, post} <- wrap(Native.ltx_info(body, false), kind, key),
          do: {:ok, state, file, header, post}
   end
 
   defp inspect_file(env, state, {:edges, head, tail, total, pin}, kind, key) do
+    with :ok <- wrap_ok(Format.validate_ltx_header(head), kind, key),
+         {:ok, state} <- ensure_lazy_named(env, state, head, kind, key) do
+      stage(env, state, {head, tail, total, pin}, kind, key)
+    end
+  end
+
+  defp ensure_lazy_named(env, state, head, kind, key) do
     case ensure_lazy(env, state, head) do
-      {:ok, state} -> stage(env, state, {head, tail, total, pin}, kind, key)
+      {:ok, state} -> {:ok, state}
       {:error, reason} -> {:error, {kind, key, reason}}
     end
   end
+
+  defp wrap_ok(:ok, _kind, _key), do: :ok
+  defp wrap_ok({:error, reason}, kind, key), do: {:error, {kind, key, reason}}
 
   defp stage(env, state, {head, tail, total, pin} = edges, kind, key) do
     idx = length(state.files)
@@ -482,18 +512,29 @@ defmodule Alambique.Replication.Restore do
          true <- room > 0 or sidecar_event(env, key, :budget),
          {:ok, body} <- read_sidecar(env, key, room),
          %{level: level, min: min, max: max} <- Keys.file_info(key) do
-      grow(env, byte_size(body))
-
-      case Native.lazy_stage_hashes(state.lazy, idx, body, level, min, max) do
-        :ok ->
-          byte_size(body)
-
-        {:error, reason} ->
-          sidecar_event(env, key, :rejected, reason)
-          0
-      end
+      stage_validated_sidecar(env, state, idx, key, body, {level, min, max})
     else
       _ -> 0
+    end
+  end
+
+  defp stage_validated_sidecar(env, state, idx, key, body, {level, min, max}) do
+    case Format.validate_sidecar(body) do
+      :ok ->
+        grow(env, byte_size(body))
+
+        case Native.lazy_stage_hashes(state.lazy, idx, body, level, min, max) do
+          :ok ->
+            byte_size(body)
+
+          {:error, reason} ->
+            sidecar_event(env, key, :rejected, reason)
+            0
+        end
+
+      {:error, reason} ->
+        sidecar_event(env, key, :rejected, reason)
+        0
     end
   end
 
