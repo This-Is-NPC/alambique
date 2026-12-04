@@ -1002,6 +1002,50 @@ defmodule Alambique do
     do: Alambique.Rewind.run(Config.fetch!(instance), cell, target, opts)
 
   @doc """
+  Creates a new, independent cell `target_id` from the replicated state of
+  `source_id` without waking, fencing or hibernating the source cell.
+
+  Reads directly from `source_id`'s replicated chain in its store, restores it
+  at the requested point in time into a disposable work directory under
+  `:data_dir`, uploads a consolidated snapshot (TXID 1, epoch 1) to
+  `target_id`, records its schema index entry, and installs a released initial
+  lease so any node in the cluster can wake and serve `target_id` immediately.
+
+  Existing cells are never overwritten: if `target_id` already has a lease or
+  replicated files, or another caller creates it concurrently, the call returns
+  `{:error, :already_exists}`.
+
+  Options:
+
+    * `:at` - point in time to clone: `:latest` (default), `{:txid, n}`
+      (positive integer TXID), or `{:at, ms}` (Unix milliseconds timestamp).
+      Invalid shapes return `{:error, {:invalid_option, :at}}`.
+    * `:timeout` - operation deadline in milliseconds (default
+      `relocate: [timeout_ms:]`, 60 000).
+    * `:to` - optional destination location id or `Alambique.Location`
+      (default: the location `Alambique.Placement.locate/3` resolves for
+      `target_id`).
+
+  Returns `{:ok, %{source: source_id, target: target_id, txid: source_txid,
+  location: location_id}}`, where `txid` is the source TXID captured in the
+  clone. Errors include `:same_cell`, `:invalid_cell_id`, `:not_found`,
+  `:already_exists`, `{:invalid_option, :at | :timeout}`,
+  `{:unknown_option, key}`, `:bad_location`, `{:unknown_location, id}`,
+  restore errors, and store errors. See `docs/how-to-clone-a-cell.md`.
+  """
+  @spec clone(instance, cell, cell, keyword) ::
+          {:ok,
+           %{
+             source: String.t(),
+             target: String.t(),
+             txid: non_neg_integer,
+             location: String.t()
+           }}
+          | {:error, term}
+  def clone(instance, source_id, target_id, opts \\ []),
+    do: Alambique.Clone.run(Config.fetch!(instance), source_id, target_id, opts)
+
+  @doc """
   Checks that the code of an instance can read every live cell (design §17).
 
   It lists the schema index of every location of the placement, which costs a
