@@ -48,6 +48,36 @@ defmodule Alambique do
       to another instance (design §5). Keep it unique to read the owners; a
       node that crashes and restarts waits `:lease_ttl_ms` plus
       `:skew_margin_ms` for its old leases.
+    * `:preset` - opinionated bundle of defaults applied above the base
+      defaults and below budget-derived and explicit options (default `nil`,
+      which keeps the base defaults):
+      * `:high_density` - tuned for many cells per node: `idle_timeout_ms:
+        60_000`, `awake: [cache_kib: 256, idle_cache_after_ms: 15_000,
+        idle_cache_kib: 32, idle_close_after_ms: 45_000, idle_gc: true]`,
+        `lazy_restore: [mode: :ranged]`.
+      * `:low_latency` - tuned for hot, latency-sensitive cells:
+        `idle_timeout_ms: 600_000`, `awake: [cache_kib: 2_048,
+        idle_cache_after_ms: nil, idle_close_after_ms: nil]`,
+        `pipeline_depth: 12`, `lazy_restore: false`.
+      * `:low_memory` - tuned for RAM-constrained nodes: `idle_timeout_ms:
+        30_000`, `awake: [cache_kib: 128, idle_cache_after_ms: 5_000,
+        idle_cache_kib: 16, idle_close_after_ms: 15_000, idle_gc: true,
+        max_cells: 2_000, max_wakes: 32]`, `lazy_restore: [mode: :ranged]`.
+      Keyword sub-options such as `:awake` deep-merge with explicit options,
+      and all cross-option checks still run on the merged result.
+    * `:memory_budget_bytes` - optional positive integer node memory budget in
+      bytes (default `nil`). Derives `awake: [max_bytes:, max_cells:,
+      max_wakes:]`: 70% of the budget for `max_bytes`, `max_cells` as
+      `max_bytes / 512 KiB` clamped to `1..20_000`, and `max_wakes` as
+      `budget / 16 MiB` clamped to `1..min(256, max_cells)`. Overrides preset
+      values and can be overridden per key by explicit `:awake` options.
+    * `:disk_budget_bytes` - optional positive integer local disk budget in
+      bytes for `:data_dir` (default `nil`). Derives `local_cache:
+      [max_bytes:]` (70% of the budget) and `wal: [max_bytes:,
+      checkpoint_bytes:]` (`max_bytes` at 20% of the budget and
+      `checkpoint_bytes` at `wal.max_bytes / 4`, capped at 64 MiB). Overrides
+      preset values and can be overridden per key by explicit `:local_cache`
+      and `:wal` options.
     * `:join` - whether the node joins the members at start (default `true`).
       With `false` it serves the calls made on it, but other nodes do not choose
       it as an owner or a preferred node until `join/1` (design §8).
